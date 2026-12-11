@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -17,6 +19,43 @@
 #include "Kosmic/Configuration/FieldConfiguration.h"
 #include "Kosmic/Law/DynamicalLaw.h"
 #include "Kosmic/Strategy/Strategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::ic {
 
@@ -149,7 +188,7 @@ class GaussianRandomFieldStrategy {
   using input = Config;
   using output = Config;
   using writes = core::law::WriteSet<
-      core::law::AccumulatesCoordinate<TargetSector, TargetField>>;
+      core::law::AccumulatesRate<TargetSector, TargetField>>;
 
   explicit GaussianRandomFieldStrategy(SpectrumFn spectrum = {},
                                        GaussianRandomFieldConfig cfg = {})
@@ -161,10 +200,10 @@ class GaussianRandomFieldStrategy {
     static_assert(std::remove_cvref_t<decltype(l)>::dimension == 3,
                   "GaussianRandomFieldStrategy requires a 3D UniformLattice.");
 
-    auto& dst = config.template field<TargetSector, TargetField>();
+    const auto& dst = config.template field<TargetSector, TargetField>();
     using Index = typename std::remove_cvref_t<decltype(dst)>::index;
-    using Value = typename std::remove_cvref_t<decltype(dst)>::value_type;
-    constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(dst)>::placement;
+    using Value = typename std::remove_cvref_t<decltype(dst)>::valueType;
+    constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(dst)>::field::placement;
 
     const auto ext = l.extents();
     const std::size_t nx = ext[0];
@@ -234,10 +273,10 @@ class GaussianRandomFieldStrategy {
 
     const std::complex<double>* raw = kbuf.data();
     const bool add = cfg_.add_to_existing;
-    core::configuration::forEachOwnedElement<kPlacement>(
+    kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          const double val = raw[s].real();
-          dst[s] = add ? static_cast<Value>(static_cast<double>(dst[s]) + val)
+          const double val = raw[s.value].real();
+          dst(s) = add ? static_cast<Value>(static_cast<double>(dst(s)) + val)
                        : static_cast<Value>(val);
         });
   }

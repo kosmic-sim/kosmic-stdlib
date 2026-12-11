@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -15,6 +17,43 @@
 #include "Kosmic/Configuration/FieldConfiguration.h"
 #include "Kosmic/Law/DynamicalLaw.h"
 #include "Kosmic/Strategy/Strategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::diagnostics {
 
@@ -149,7 +188,7 @@ class PowerSpectrumMapping {
 
     const auto& src = config.template field<SourceSector, SourceField>();
     using Index = typename std::remove_cvref_t<decltype(src)>::index;
-    constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(src)>::placement;
+    constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(src)>::field::placement;
 
     const auto ext = l.extents();
     const std::size_t nx = ext[0];
@@ -162,30 +201,30 @@ class PowerSpectrumMapping {
     const double lz = static_cast<double>(nz) * l.spacing(2);
     const double volume = lx * ly * lz;
 
-    const double total_sites = core::configuration::sumOverOwnedElements<kPlacement>(
+    const double total_sites = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index) { return 1.0; });
-    const double sum_val = core::configuration::sumOverOwnedElements<kPlacement>(
-        ctx.backend(), l, KOSMIC_LAMBDA(Index s) { return static_cast<double>(src[s]); });
+    const double sum_val = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
+        ctx.backend(), l, KOSMIC_LAMBDA(Index s) { return static_cast<double>(src(s)); });
     const double mean = (total_sites > 0.0) ? (sum_val / total_sites) : 0.0;
 
-    const double sum_var = core::configuration::sumOverOwnedElements<kPlacement>(
+    const double sum_var = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          const double d = static_cast<double>(src[s]) - mean;
+          const double d = static_cast<double>(src(s)) - mean;
           return d * d;
         });
 
     PowerSpectrumResult out{};
-    out.time = config.clock.time;
-    out.step_count = config.clock.step_count;
+    out.time = config.clock.t;
+    out.step_count = config.clock.step;
     out.field_mean = mean;
     out.field_variance = (total_sites > 0.0) ? (sum_var / total_sites) : 0.0;
 
     std::vector<std::complex<double>> buf(n_tot, std::complex<double>(0.0, 0.0));
     std::complex<double>* raw = buf.data();
     const double offset = cfg_.subtract_mean ? mean : 0.0;
-    core::configuration::forEachOwnedElement<kPlacement>(
+    kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          raw[s] = std::complex<double>(static_cast<double>(src[s]) - offset, 0.0);
+          raw[s.value] = std::complex<double>(static_cast<double>(src(s)) - offset, 0.0);
         });
 
     if constexpr (detail::HasForwardFft3DService<Context>) {

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <Kosmic/Lattice/Index.h>
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -9,6 +12,43 @@
 #include "Kosmic/Configuration/FieldConfiguration.h"
 #include "Kosmic/Law/DynamicalLaw.h"
 #include "Kosmic/Strategy/Strategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::diagnostics {
 
@@ -57,7 +97,7 @@ struct EnergyBudgetResult {
 
 /// Core-integrated scalar-sector energy budget and equation-of-state diagnostic mapping.
 ///
-/// Works in any lattice dimension D using `core::configuration::sumOverOwnedElements` and
+/// Works in any lattice dimension D using `kosmic::stdlib::detail::sumOverPhysicalElements` and
 /// forward finite differences via `UniformLattice::neighbour` with zero heap allocations.
 /// Satisfies `kosmic::core::strategy::Mapping<Self, Context>`.
 template <typename Config, typename PhiSector, typename PhiField,
@@ -84,7 +124,7 @@ class EnergyBudgetMapping {
     using Lattice = std::remove_cvref_t<decltype(l)>;
     using Index = typename std::remove_cvref_t<decltype(phi)>::index;
     constexpr std::size_t D = Lattice::dimension;
-    constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(phi)>::placement;
+    constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(phi)>::field::placement;
 
     std::array<double, D> inv_h2{};
     for (std::size_t axis = 0; axis < D; ++axis) {
@@ -92,38 +132,38 @@ class EnergyBudgetMapping {
       inv_h2[axis] = 1.0 / (h * h);
     }
 
-    const double total_sites = core::configuration::sumOverOwnedElements<kPlacement>(
+    const double total_sites = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index) { return 1.0; });
 
     EnergyBudgetResult res{};
-    res.time = config.clock.time;
-    res.step_count = config.clock.step_count;
+    res.time = config.clock.t;
+    res.step_count = config.clock.step;
     if (total_sites <= 0.0) return res;
 
     const double inv_n = 1.0 / total_sites;
 
-    const double kin_sum = core::configuration::sumOverOwnedElements<kPlacement>(
+    const double kin_sum = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          const double p = static_cast<double>(pi[s]);
+          const double p = static_cast<double>(pi(s));
           return 0.5 * p * p;
         });
 
-    const double grad_sum = core::configuration::sumOverOwnedElements<kPlacement>(
+    const double grad_sum = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          const double phi_c = static_cast<double>(phi[s]);
+          const double phi_c = static_cast<double>(phi(s));
           double g2 = 0.0;
           for (std::size_t axis = 0; axis < D; ++axis) {
-            const Index sp = l.neighbour(s, axis, core::Side::HIGH);
-            const double diff = static_cast<double>(phi[sp]) - phi_c;
+            const Index sp = l.neighbour(s, axis, core::lattice::Side::UPPER);
+            const double diff = static_cast<double>(phi(sp)) - phi_c;
             g2 += diff * diff * inv_h2[axis];
           }
           return 0.5 * g2;
         });
 
     const PotentialFn pot = potential_;
-    const double pot_sum = core::configuration::sumOverOwnedElements<kPlacement>(
+    const double pot_sum = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          return pot(static_cast<double>(phi[s]));
+          return pot(static_cast<double>(phi(s)));
         });
 
     res.kinetic_density = factors_.kinetic_scale * (kin_sum * inv_n);

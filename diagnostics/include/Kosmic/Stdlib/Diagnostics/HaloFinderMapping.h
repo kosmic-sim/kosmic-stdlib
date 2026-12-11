@@ -1,5 +1,8 @@
 #pragma once
 
+#include <Kosmic/Lattice/Index.h>
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -11,6 +14,43 @@
 #include "Kosmic/Configuration/FieldConfiguration.h"
 #include "Kosmic/Law/DynamicalLaw.h"
 #include "Kosmic/Strategy/Strategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::diagnostics {
 
@@ -52,20 +92,20 @@ class HaloFinderMapping {
 
     const auto& rho = config.template field<Sector, DensityField>();
     using Index = typename std::remove_cvref_t<decltype(rho)>::index;
-    constexpr core::Placement kP = std::remove_cvref_t<decltype(rho)>::placement;
+    constexpr core::lattice::LatticePlacement kP = std::remove_cvref_t<decltype(rho)>::field::placement;
 
     const auto ext = l.extents();
     const std::size_t n_tot = ext[0] * ext[1] * ext[2];
     const double cell_vol = l.spacing(0) * l.spacing(1) * l.spacing(2);
 
-    const double sum_rho = core::configuration::sumOverOwnedElements<kP>(
-        ctx.backend(), l, KOSMIC_LAMBDA(Index s) { return static_cast<double>(rho[s]); });
+    const double sum_rho = kosmic::stdlib::detail::sumOverPhysicalElements<kP>(
+        ctx.backend(), l, KOSMIC_LAMBDA(Index s) { return static_cast<double>(rho(s)); });
     const double mean_rho = (n_tot > 0) ? (sum_rho / static_cast<double>(n_tot)) : 0.0;
     const double cutoff = threshold_ * mean_rho;
 
     HaloCatalogResult out{};
-    out.time = config.clock.time;
-    out.step_count = config.clock.step_count;
+    out.time = config.clock.t;
+    out.step_count = config.clock.step;
     out.mean_density = mean_rho;
 
     if (mean_rho <= 0.0 || n_tot == 0) return out;
@@ -73,27 +113,28 @@ class HaloFinderMapping {
     std::vector<std::uint8_t> visited(n_tot, 0);
     std::queue<Index> q;
 
-    for (Index seed = 0; seed < n_tot; ++seed) {
-      if (visited[seed] || static_cast<double>(rho[seed]) < cutoff) continue;
+    for (std::size_t seed_raw = 0; seed_raw < n_tot; ++seed_raw) {
+      const Index seed{seed_raw};
+      if (visited[seed.value] || static_cast<double>(rho(seed)) < cutoff) continue;
 
-      visited[seed] = 1;
+      visited[seed.value] = 1;
       q.push(seed);
 
       OverdensityClump clump{};
-      const auto seed_c = l.coords(seed);
+      const auto seed_c = l.multi(seed);
       std::array<double, 3> rel_pos_sum{0.0, 0.0, 0.0};
 
       while (!q.empty()) {
         const Index cur = q.front();
         q.pop();
 
-        const double val = static_cast<double>(rho[cur]);
+        const double val = static_cast<double>(rho(cur));
         const double dm = val * cell_vol;
         clump.cell_count += 1;
         clump.total_mass += dm;
         clump.peak_density = std::max(clump.peak_density, val);
 
-        const auto c = l.coords(cur);
+        const auto c = l.multi(cur);
         for (std::size_t d = 0; d < 3; ++d) {
           // Minimum-image displacement relative to seed cell to avoid periodic wrap artifacts.
           double delta = static_cast<double>(c[d]) - static_cast<double>(seed_c[d]);
@@ -104,10 +145,10 @@ class HaloFinderMapping {
         }
 
         for (std::size_t axis = 0; axis < 3; ++axis) {
-          for (core::Side side : {core::Side::LOW, core::Side::HIGH}) {
+          for (core::lattice::Side side : {core::lattice::Side::LOWER, core::lattice::Side::UPPER}) {
             const Index nb = l.neighbour(cur, axis, side);
-            if (!visited[nb] && static_cast<double>(rho[nb]) >= cutoff) {
-              visited[nb] = 1;
+            if (!visited[nb.value] && static_cast<double>(rho(nb)) >= cutoff) {
+              visited[nb.value] = 1;
               q.push(nb);
             }
           }

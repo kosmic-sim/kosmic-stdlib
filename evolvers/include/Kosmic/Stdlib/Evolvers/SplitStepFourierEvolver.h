@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <array>
 #include <cmath>
 #include <complex>
@@ -13,6 +15,43 @@
 #include "Kosmic/Configuration/FieldConfiguration.h"
 #include "Kosmic/Law/DynamicalLaw.h"
 #include "Kosmic/Strategy/Strategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::evolvers {
 
@@ -87,7 +126,7 @@ class SplitStepFourierEvolver {
  public:
   using input = Config;
   using output = Config;
-  using writes = core::law::WriteSet<core::law::AccumulatesCoordinate<WaveSector, PsiField>>;
+  using writes = core::law::WriteSet<core::law::AccumulatesRate<WaveSector, PsiField>>;
 
   explicit SplitStepFourierEvolver(double mass = 1.0, double g_self = 0.0,
                                    double potential_scale = 1.0) noexcept
@@ -99,29 +138,29 @@ class SplitStepFourierEvolver {
     static_assert(std::remove_cvref_t<decltype(l)>::dimension == 3,
                   "SplitStepFourierEvolver requires a 3D UniformLattice.");
 
-    auto& psi = config.template field<WaveSector, PsiField>();
+    const auto& psi = config.template field<WaveSector, PsiField>();
     using Index = typename std::remove_cvref_t<decltype(psi)>::index;
-    constexpr core::Placement kP = std::remove_cvref_t<decltype(psi)>::placement;
+    constexpr core::lattice::LatticePlacement kP = std::remove_cvref_t<decltype(psi)>::field::placement;
 
     auto potentialHalfKick = [&](double half_dt) {
       const double g_s = g_self_;
       const double p_scale = potential_scale_;
       if constexpr (std::is_void_v<PotentialSector>) {
         if (g_s == 0.0) return;
-        core::configuration::forEachOwnedElement<kP>(
+        kosmic::stdlib::detail::forEachPhysicalElement<kP>(
             ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-              const std::complex<double> z = psi[s];
+              const std::complex<double> z = psi(s);
               const double phase = -half_dt * g_s * std::norm(z);
-              psi[s] = z * std::complex<double>(std::cos(phase), std::sin(phase));
+              psi(s) = z * std::complex<double>(std::cos(phase), std::sin(phase));
             });
       } else {
         const auto& pot = config.template field<PotentialSector, PotentialField>();
-        core::configuration::forEachOwnedElement<kP>(
+        kosmic::stdlib::detail::forEachPhysicalElement<kP>(
             ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-              const std::complex<double> z = psi[s];
-              const double v = p_scale * static_cast<double>(pot[s]) + g_s * std::norm(z);
+              const std::complex<double> z = psi(s);
+              const double v = p_scale * static_cast<double>(pot(s)) + g_s * std::norm(z);
               const double phase = -half_dt * v;
-              psi[s] = z * std::complex<double>(std::cos(phase), std::sin(phase));
+              psi(s) = z * std::complex<double>(std::cos(phase), std::sin(phase));
             });
       }
     };
@@ -138,8 +177,8 @@ class SplitStepFourierEvolver {
 
     std::vector<std::complex<double>> buf(nx * ny * nz);
     std::complex<double>* raw = buf.data();
-    core::configuration::forEachOwnedElement<kP>(
-        ctx.backend(), l, KOSMIC_LAMBDA(Index s) { raw[s] = psi[s]; });
+    kosmic::stdlib::detail::forEachPhysicalElement<kP>(
+        ctx.backend(), l, KOSMIC_LAMBDA(Index s) { raw[s.value] = psi(s); });
 
     detail::fft3d(buf, ext, false);
 
@@ -158,8 +197,8 @@ class SplitStepFourierEvolver {
 
     detail::fft3d(buf, ext, true);
 
-    core::configuration::forEachOwnedElement<kP>(
-        ctx.backend(), l, KOSMIC_LAMBDA(Index s) { psi[s] = raw[s]; });
+    kosmic::stdlib::detail::forEachPhysicalElement<kP>(
+        ctx.backend(), l, KOSMIC_LAMBDA(Index s) { psi(s) = raw[s.value]; });
 
     // 3. Potential half-kick (dt / 2).
     potentialHalfKick(0.5 * dt);
@@ -167,9 +206,9 @@ class SplitStepFourierEvolver {
 
   template <typename Context>
   void apply(const Context& ctx, Config& config) const {
-    const double dt = config.clock.dt();
+    const double dt = config.clock.dt;
     step(ctx, config, dt);
-    config.clock.advance(dt);
+    config.clock.t += dt; ++config.clock.step;
   }
 
  private:

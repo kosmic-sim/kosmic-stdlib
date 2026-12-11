@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -15,6 +17,43 @@
 #include "Kosmic/Law/DynamicalLaw.h"
 #include "Kosmic/Stdlib/Operators/CovariantAndVectorOperators.h"
 #include "Kosmic/Strategy/Strategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::gw {
 
@@ -182,12 +221,12 @@ class PassiveGwEvolutionStrategy {
     static_assert(std::remove_cvref_t<decltype(l)>::dimension == 3,
                   "PassiveGwEvolutionStrategy requires a 3D UniformLattice.");
 
-    auto& u = config.template field<GwSector, UField>();
-    auto& pi = config.template field<GwSector, PiField>();
+    const auto& u = config.template field<GwSector, UField>();
+    const auto& pi = config.template field<GwSector, PiField>();
     const auto& phi = config.template field<SourceSector, SourcePhiField>();
 
     using Index = typename std::remove_cvref_t<decltype(u)>::index;
-    constexpr core::Placement kP = std::remove_cvref_t<decltype(u)>::placement;
+    constexpr core::lattice::LatticePlacement kP = std::remove_cvref_t<decltype(u)>::field::placement;
 
     const double src_pref = source_prefactor_;
     const double damp = 1.0 / (1.0 + 0.5 * friction_ * dt);
@@ -195,7 +234,7 @@ class PassiveGwEvolutionStrategy {
 
     // Velocity-Verlet kick-drift-kick on passive tensor sector.
     auto kick = [&](double half_dt) {
-      core::configuration::forEachOwnedElement<kP>(
+      kosmic::stdlib::detail::forEachPhysicalElement<kP>(
           ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
             const auto lap = operators::Laplacian2::apply(l, u, s);
             const double gx = static_cast<double>(operators::CentralDiff::apply(l, phi, s, 0));
@@ -204,19 +243,19 @@ class PassiveGwEvolutionStrategy {
 
             const SymTensor3 src{{gx * gx, gy * gy, gz * gz, gx * gy, gx * gz, gy * gz}};
             const SymTensor3 force = lap + src_pref * src;
-            pi[s] = (pi[s] * damp_num + force * half_dt) * damp;
+            pi(s) = (pi(s) * damp_num + force * half_dt) * damp;
           });
     };
 
     kick(0.5 * dt);
-    core::configuration::forEachOwnedElement<kP>(
-        ctx.backend(), l, KOSMIC_LAMBDA(Index s) { u[s] += pi[s] * dt; });
+    kosmic::stdlib::detail::forEachPhysicalElement<kP>(
+        ctx.backend(), l, KOSMIC_LAMBDA(Index s) { u(s) += pi(s) * dt; });
     kick(0.5 * dt);
   }
 
   template <typename Context>
   void apply(const Context& ctx, Config& config) const {
-    step(ctx, config, config.clock.dt());
+    step(ctx, config, config.clock.dt);
   }
 
   void setHubbleFriction(double friction) noexcept { friction_ = friction; }
@@ -251,7 +290,7 @@ class GwSpectrumMapping {
 
     const auto& pi = config.template field<GwSector, PiField>();
     using Index = typename std::remove_cvref_t<decltype(pi)>::index;
-    constexpr core::Placement kP = std::remove_cvref_t<decltype(pi)>::placement;
+    constexpr core::lattice::LatticePlacement kP = std::remove_cvref_t<decltype(pi)>::field::placement;
 
     const auto ext = l.extents();
     const std::size_t nx = ext[0], ny = ext[1], nz = ext[2];
@@ -265,8 +304,8 @@ class GwSpectrumMapping {
     for (std::size_t c = 0; c < 6; ++c) {
       kbuf[c].assign(n_tot, std::complex<double>(0.0, 0.0));
       std::complex<double>* raw = kbuf[c].data();
-      core::configuration::forEachOwnedElement<kP>(
-          ctx.backend(), l, KOSMIC_LAMBDA(Index s) { raw[s] = std::complex<double>(pi[s][c], 0.0); });
+      kosmic::stdlib::detail::forEachPhysicalElement<kP>(
+          ctx.backend(), l, KOSMIC_LAMBDA(Index s) { raw[s.value] = std::complex<double>(pi(s)[c], 0.0); });
       detail::forwardFft3dNormalized(kbuf[c], ext);
     }
 
@@ -307,8 +346,8 @@ class GwSpectrumMapping {
     }
 
     GwSpectrumResult out{};
-    out.time = config.clock.time;
-    out.step_count = config.clock.step_count;
+    out.time = config.clock.t;
+    out.step_count = config.clock.step;
     const double rho_pref = (m_pl_ * m_pl_) / (4.0 * a_ * a_);
     out.total_gw_energy_density = rho_pref * total_tt_sq;
 

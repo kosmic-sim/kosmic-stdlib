@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Kosmic/Lattice/Index.h>
 #include <array>
 #include <cmath>
 #include <complex>
@@ -16,28 +17,28 @@ namespace kosmic::stdlib::operators {
 struct ForwardDiff {
   template <typename Lattice, typename Storage>
   [[nodiscard]] static auto apply(const Lattice& l, const Storage& f,
-                                  typename Lattice::index s, std::size_t axis) noexcept {
-    const auto sp = l.neighbour(s, axis, core::Side::HIGH);
-    return (f[sp] - f[s]) / l.spacing(axis);
+                                  typename Storage::index s, std::size_t axis) noexcept {
+    const auto sp = l.neighbour(s, axis, core::lattice::Side::UPPER);
+    return (f(sp) - f(s)) / l.spacing(axis);
   }
 };
 
 struct BackwardDiff {
   template <typename Lattice, typename Storage>
   [[nodiscard]] static auto apply(const Lattice& l, const Storage& f,
-                                  typename Lattice::index s, std::size_t axis) noexcept {
-    const auto sm = l.neighbour(s, axis, core::Side::LOW);
-    return (f[s] - f[sm]) / l.spacing(axis);
+                                  typename Storage::index s, std::size_t axis) noexcept {
+    const auto sm = l.neighbour(s, axis, core::lattice::Side::LOWER);
+    return (f(s) - f(sm)) / l.spacing(axis);
   }
 };
 
 struct CentralDiff {
   template <typename Lattice, typename Storage>
   [[nodiscard]] static auto apply(const Lattice& l, const Storage& f,
-                                  typename Lattice::index s, std::size_t axis) noexcept {
-    const auto sp = l.neighbour(s, axis, core::Side::HIGH);
-    const auto sm = l.neighbour(s, axis, core::Side::LOW);
-    return (f[sp] - f[sm]) / (2.0 * l.spacing(axis));
+                                  typename Storage::index s, std::size_t axis) noexcept {
+    const auto sp = l.neighbour(s, axis, core::lattice::Side::UPPER);
+    const auto sm = l.neighbour(s, axis, core::lattice::Side::LOWER);
+    return (f(sp) - f(sm)) / (2.0 * l.spacing(axis));
   }
 };
 
@@ -45,16 +46,16 @@ struct CentralDiff {
 struct Laplacian2 {
   template <typename Lattice, typename Storage>
   [[nodiscard]] static auto apply(const Lattice& l, const Storage& f,
-                                  typename Lattice::index s) noexcept {
-    using Value = typename std::remove_cvref_t<Storage>::value_type;
+                                  typename Storage::index s) noexcept {
+    using Value = typename std::remove_cvref_t<Storage>::valueType;
     constexpr std::size_t D = std::remove_cvref_t<Lattice>::dimension;
     Value acc{};
-    const Value fc = f[s];
+    const Value fc = f(s);
     for (std::size_t axis = 0; axis < D; ++axis) {
-      const auto sp = l.neighbour(s, axis, core::Side::HIGH);
-      const auto sm = l.neighbour(s, axis, core::Side::LOW);
+      const auto sp = l.neighbour(s, axis, core::lattice::Side::UPPER);
+      const auto sm = l.neighbour(s, axis, core::lattice::Side::LOWER);
       const double inv_h2 = 1.0 / (l.spacing(axis) * l.spacing(axis));
-      acc += (f[sp] + f[sm] - 2.0 * fc) * inv_h2;
+      acc += (f(sp) + f(sm) - 2.0 * fc) * inv_h2;
     }
     return acc;
   }
@@ -65,18 +66,18 @@ struct Laplacian2 {
 struct Laplacian4 {
   template <typename Lattice, typename Storage>
   [[nodiscard]] static auto apply(const Lattice& l, const Storage& f,
-                                  typename Lattice::index s) noexcept {
-    using Value = typename std::remove_cvref_t<Storage>::value_type;
+                                  typename Storage::index s) noexcept {
+    using Value = typename std::remove_cvref_t<Storage>::valueType;
     constexpr std::size_t D = std::remove_cvref_t<Lattice>::dimension;
     Value acc{};
-    const Value fc = f[s];
+    const Value fc = f(s);
     for (std::size_t axis = 0; axis < D; ++axis) {
-      const auto sp1 = l.neighbour(s, axis, core::Side::HIGH);
-      const auto sp2 = l.neighbour(sp1, axis, core::Side::HIGH);
-      const auto sm1 = l.neighbour(s, axis, core::Side::LOW);
-      const auto sm2 = l.neighbour(sm1, axis, core::Side::LOW);
+      const auto sp1 = l.neighbour(s, axis, core::lattice::Side::UPPER);
+      const auto sp2 = l.neighbour(sp1, axis, core::lattice::Side::UPPER);
+      const auto sm1 = l.neighbour(s, axis, core::lattice::Side::LOWER);
+      const auto sm2 = l.neighbour(sm1, axis, core::lattice::Side::LOWER);
       const double inv_12h2 = 1.0 / (12.0 * l.spacing(axis) * l.spacing(axis));
-      acc += (-f[sp2] + 16.0 * f[sp1] - 30.0 * fc + 16.0 * f[sm1] - f[sm2]) * inv_12h2;
+      acc += (-f(sp2) + 16.0 * f(sp1) - 30.0 * fc + 16.0 * f(sm1) - f(sm2)) * inv_12h2;
     }
     return acc;
   }
@@ -87,7 +88,7 @@ struct Laplacian4 {
 struct DivergenceBackward3D {
   template <typename Lattice, typename StorageX, typename StorageY, typename StorageZ>
   [[nodiscard]] static double apply(const Lattice& l, const StorageX& vx, const StorageY& vy,
-                                    const StorageZ& vz, typename Lattice::index s) noexcept {
+                                    const StorageZ& vz, typename StorageX::index s) noexcept {
     static_assert(std::remove_cvref_t<Lattice>::dimension == 3,
                   "DivergenceBackward3D requires a 3D UniformLattice.");
     return static_cast<double>(BackwardDiff::apply(l, vx, s, 0)) +
@@ -100,7 +101,7 @@ struct DivergenceBackward3D {
 struct FieldStrengthForward {
   template <typename Lattice, typename StorageMu, typename StorageNu>
   [[nodiscard]] static double apply(const Lattice& l, const StorageMu& a_mu,
-                                    const StorageNu& a_nu, typename Lattice::index s,
+                                    const StorageNu& a_nu, typename StorageMu::index s,
                                     std::size_t mu, std::size_t nu) noexcept {
     return static_cast<double>(ForwardDiff::apply(l, a_nu, s, mu)) -
            static_cast<double>(ForwardDiff::apply(l, a_mu, s, nu));
@@ -113,7 +114,7 @@ struct CurlForward3D {
   template <typename Lattice, typename StorageX, typename StorageY, typename StorageZ>
   [[nodiscard]] static std::array<double, 3> apply(const Lattice& l, const StorageX& ax,
                                                    const StorageY& ay, const StorageZ& az,
-                                                   typename Lattice::index s) noexcept {
+                                                   typename StorageX::index s) noexcept {
     static_assert(std::remove_cvref_t<Lattice>::dimension == 3,
                   "CurlForward3D requires a 3D UniformLattice.");
     return {
@@ -137,13 +138,13 @@ struct U1CovariantOperators {
   [[nodiscard]] static std::complex<double> forwardDiff(const Lattice& l,
                                                         const ComplexStorage& phi,
                                                         const GaugeStorage& a_mu,
-                                                        typename Lattice::index s,
+                                                        typename ComplexStorage::index s,
                                                         std::size_t axis, double g) noexcept {
     const double h = l.spacing(axis);
-    const auto sp = l.neighbour(s, axis, core::Side::HIGH);
-    const auto u = linkPhase(g, h, static_cast<double>(a_mu[s]));
-    return (u * static_cast<std::complex<double>>(phi[sp]) -
-            static_cast<std::complex<double>>(phi[s])) /
+    const auto sp = l.neighbour(s, axis, core::lattice::Side::UPPER);
+    const auto u = linkPhase(g, h, static_cast<double>(a_mu(s)));
+    return (u * static_cast<std::complex<double>>(phi(sp)) -
+            static_cast<std::complex<double>>(phi(s))) /
            h;
   }
 
@@ -155,20 +156,20 @@ struct U1CovariantOperators {
                                                         const ComplexStorage& phi,
                                                         const GaugeX& ax, const GaugeY& ay,
                                                         const GaugeZ& az,
-                                                        typename Lattice::index s,
+                                                        typename ComplexStorage::index s,
                                                         double g) noexcept {
     static_assert(std::remove_cvref_t<Lattice>::dimension == 3,
                   "U1CovariantOperators::laplacian3D requires a 3D UniformLattice.");
-    const auto phi_c = static_cast<std::complex<double>>(phi[s]);
+    const auto phi_c = static_cast<std::complex<double>>(phi(s));
 
     auto axisTerm = [&](const auto& a_field, std::size_t axis) noexcept -> std::complex<double> {
       const double h = l.spacing(axis);
-      const auto sp = l.neighbour(s, axis, core::Side::HIGH);
-      const auto sm = l.neighbour(s, axis, core::Side::LOW);
-      const auto u_fwd = linkPhase(g, h, static_cast<double>(a_field[s]));
-      const auto u_bwd = std::conj(linkPhase(g, h, static_cast<double>(a_field[sm])));
-      return (u_fwd * static_cast<std::complex<double>>(phi[sp]) +
-              u_bwd * static_cast<std::complex<double>>(phi[sm]) - 2.0 * phi_c) /
+      const auto sp = l.neighbour(s, axis, core::lattice::Side::UPPER);
+      const auto sm = l.neighbour(s, axis, core::lattice::Side::LOWER);
+      const auto u_fwd = linkPhase(g, h, static_cast<double>(a_field(s)));
+      const auto u_bwd = std::conj(linkPhase(g, h, static_cast<double>(a_field(sm))));
+      return (u_fwd * static_cast<std::complex<double>>(phi(sp)) +
+              u_bwd * static_cast<std::complex<double>>(phi(sm)) - 2.0 * phi_c) /
              (h * h);
     };
 
@@ -180,13 +181,13 @@ struct U1CovariantOperators {
   /// Satisfies exact discrete current conservation d_t rho + div^- J = 0.
   template <typename Lattice, typename ComplexStorage, typename GaugeStorage>
   [[nodiscard]] static double linkCurrent(const Lattice& l, const ComplexStorage& phi,
-                                          const GaugeStorage& a_mu, typename Lattice::index s,
+                                          const GaugeStorage& a_mu, typename ComplexStorage::index s,
                                           std::size_t axis, double g) noexcept {
     const double h = l.spacing(axis);
-    const auto sp = l.neighbour(s, axis, core::Side::HIGH);
-    const auto u = linkPhase(g, h, static_cast<double>(a_mu[s]));
-    const auto prod = std::conj(static_cast<std::complex<double>>(phi[s])) * u *
-                      static_cast<std::complex<double>>(phi[sp]);
+    const auto sp = l.neighbour(s, axis, core::lattice::Side::UPPER);
+    const auto u = linkPhase(g, h, static_cast<double>(a_mu(s)));
+    const auto prod = std::conj(static_cast<std::complex<double>>(phi(s))) * u *
+                      static_cast<std::complex<double>>(phi(sp));
     return (2.0 * g / h) * prod.imag();
   }
 
@@ -194,8 +195,8 @@ struct U1CovariantOperators {
   template <typename ComplexStorage, typename MomentumStorage, typename Index>
   [[nodiscard]] static double chargeDensity(const ComplexStorage& phi, const MomentumStorage& pi,
                                             Index s, double g) noexcept {
-    const auto prod = std::conj(static_cast<std::complex<double>>(phi[s])) *
-                      static_cast<std::complex<double>>(pi[s]);
+    const auto prod = std::conj(static_cast<std::complex<double>>(phi(s))) *
+                      static_cast<std::complex<double>>(pi(s));
     return 2.0 * g * prod.imag();
   }
 };

@@ -24,7 +24,7 @@ class PeriodicMappingRecorder {
 
   template <typename Context, typename Config>
   void record(const Context& ctx, const Config& config) {
-    if (config.clock.step_count % stride_ == 0) {
+    if (config.clock.step % stride_ == 0) {
       sink_(mapping_.apply(ctx, config));
       ++record_count_;
     }

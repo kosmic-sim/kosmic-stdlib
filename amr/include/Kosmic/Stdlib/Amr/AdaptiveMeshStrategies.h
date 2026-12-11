@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,6 +14,43 @@
 #include "Kosmic/Law/DynamicalLaw.h"
 #include "Kosmic/Stdlib/Operators/CovariantAndVectorOperators.h"
 #include "Kosmic/Strategy/Strategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::amr {
 
@@ -57,24 +96,24 @@ class GradientRefinementIndicatorMapping {
 
     const auto& f = config.template field<Sector, Field>();
     using Index = typename std::remove_cvref_t<decltype(f)>::index;
-    constexpr core::Placement kP = std::remove_cvref_t<decltype(f)>::placement;
+    constexpr core::lattice::LatticePlacement kP = std::remove_cvref_t<decltype(f)>::field::placement;
 
     const auto ext = l.extents();
     const std::size_t n_tot = ext[0] * ext[1] * ext[2];
     std::vector<double> indicator(n_tot, 0.0);
     double* ind_ptr = indicator.data();
 
-    core::configuration::forEachOwnedElement<kP>(
+    kosmic::stdlib::detail::forEachPhysicalElement<kP>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
           const double gx = static_cast<double>(operators::CentralDiff::apply(l, f, s, 0)) * l.spacing(0);
           const double gy = static_cast<double>(operators::CentralDiff::apply(l, f, s, 1)) * l.spacing(1);
           const double gz = static_cast<double>(operators::CentralDiff::apply(l, f, s, 2)) * l.spacing(2);
-          ind_ptr[s] = std::sqrt(gx * gx + gy * gy + gz * gz);
+          ind_ptr[s.value] = std::sqrt(gx * gx + gy * gy + gz * gz);
         });
 
     RefinementTagReport report{};
-    report.time = config.clock.time;
-    report.step_count = config.clock.step_count;
+    report.time = config.clock.t;
+    report.step_count = config.clock.step;
 
     std::array<std::size_t, 3> lo = ext;
     std::array<std::size_t, 3> hi = {0, 0, 0};
@@ -83,7 +122,7 @@ class GradientRefinementIndicatorMapping {
       report.max_indicator = std::max(report.max_indicator, indicator[s]);
       if (indicator[s] > threshold_) {
         ++report.tagged_cells;
-        const auto c = l.coords(s);
+        const auto c = l.multi(Index{s});
         for (std::size_t d = 0; d < 3; ++d) {
           lo[d] = std::min(lo[d], c[d]);
           hi[d] = std::max(hi[d], c[d] + 1);
@@ -148,7 +187,7 @@ class PeriodicStrategy {
 
   template <typename Context>
   void apply(const Context& ctx, Config& config) {
-    if (config.clock.step_count % stride_ == 0) {
+    if (config.clock.step % stride_ == 0) {
       inner_.apply(ctx, config);
     }
   }
@@ -173,12 +212,12 @@ class AdaptiveSubcycleStrategy {
   template <typename Context>
   void apply(const Context& ctx, Config& config) {
     const std::size_t n = std::max<std::size_t>(1, policy_(ctx, config));
-    const double dt = config.clock.dt();
+    const double dt = config.clock.dt;
     const double sub_dt = dt / static_cast<double>(n);
     for (std::size_t i = 0; i < n; ++i) {
       evolver_.step(ctx, config, sub_dt);
     }
-    config.clock.advance(dt);
+    config.clock.t += dt; ++config.clock.step;
     last_substeps_ = n;
   }
 

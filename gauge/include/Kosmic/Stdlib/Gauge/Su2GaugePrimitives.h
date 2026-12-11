@@ -1,5 +1,8 @@
 #pragma once
 
+#include <Kosmic/Lattice/Index.h>
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -11,6 +14,43 @@
 #include "Kosmic/Stage/Constraint.h"
 #include "Kosmic/Stdlib/Math/LieGroup.h"
 #include "Kosmic/Strategy/Strategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::gauge {
 
@@ -44,34 +84,34 @@ class Su2LinkDrift {
     static_assert(std::remove_cvref_t<decltype(l)>::dimension == 3,
                   "Su2LinkDrift requires a 3D UniformLattice.");
 
-    auto& ux = config.template field<GaugeSector, UxField>();
-    auto& uy = config.template field<GaugeSector, UyField>();
-    auto& uz = config.template field<GaugeSector, UzField>();
+    const auto& ux = config.template field<GaugeSector, UxField>();
+    const auto& uy = config.template field<GaugeSector, UyField>();
+    const auto& uz = config.template field<GaugeSector, UzField>();
     const auto& ex = config.template field<GaugeSector, ExField>();
     const auto& ey = config.template field<GaugeSector, EyField>();
     const auto& ez = config.template field<GaugeSector, EzField>();
 
     using Index = typename std::remove_cvref_t<decltype(ux)>::index;
-    constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(ux)>::placement;
+    constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(ux)>::field::placement;
 
     const double cx = dt * g_ * l.spacing(0) * electric_scale_;
     const double cy = dt * g_ * l.spacing(1) * electric_scale_;
     const double cz = dt * g_ * l.spacing(2) * electric_scale_;
 
-    core::configuration::forEachOwnedElement<kPlacement>(
+    kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          const auto& e0 = ex[s];
-          const auto& e1 = ey[s];
-          const auto& e2 = ez[s];
-          ux[s] = (math::SU2::expAlgebra({cx * e0[0], cx * e0[1], cx * e0[2]}) * ux[s]).projected();
-          uy[s] = (math::SU2::expAlgebra({cy * e1[0], cy * e1[1], cy * e1[2]}) * uy[s]).projected();
-          uz[s] = (math::SU2::expAlgebra({cz * e2[0], cz * e2[1], cz * e2[2]}) * uz[s]).projected();
+          const auto& e0 = ex(s);
+          const auto& e1 = ey(s);
+          const auto& e2 = ez(s);
+          ux(s) = (math::SU2::expAlgebra({cx * e0[0], cx * e0[1], cx * e0[2]}) * ux(s)).projected();
+          uy(s) = (math::SU2::expAlgebra({cy * e1[0], cy * e1[1], cy * e1[2]}) * uy(s)).projected();
+          uz(s) = (math::SU2::expAlgebra({cz * e2[0], cz * e2[1], cz * e2[2]}) * uz(s)).projected();
         });
   }
 
   template <typename Context>
   void apply(const Context& ctx, Config& config) const {
-    step(ctx, config, config.clock.dt());
+    step(ctx, config, config.clock.dt);
   }
 
  private:
@@ -112,12 +152,12 @@ class Su2PlaquetteKick {
     const auto& ux = config.template field<GaugeSector, UxField>();
     const auto& uy = config.template field<GaugeSector, UyField>();
     const auto& uz = config.template field<GaugeSector, UzField>();
-    auto& ex = config.template field<GaugeSector, ExField>();
-    auto& ey = config.template field<GaugeSector, EyField>();
-    auto& ez = config.template field<GaugeSector, EzField>();
+    const auto& ex = config.template field<GaugeSector, ExField>();
+    const auto& ey = config.template field<GaugeSector, EyField>();
+    const auto& ez = config.template field<GaugeSector, EzField>();
 
     using Index = typename std::remove_cvref_t<decltype(ex)>::index;
-    constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(ex)>::placement;
+    constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(ex)>::field::placement;
 
     const double hx = l.spacing(0);
     const double hy = l.spacing(1);
@@ -129,57 +169,57 @@ class Su2PlaquetteKick {
     const double pref_y = -2.0 * dt * magnetic_scale_ / (g_ * hy);
     const double pref_z = -2.0 * dt * magnetic_scale_ / (g_ * hz);
 
-    core::configuration::forEachOwnedElement<kPlacement>(
+    kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          const Index sxp = l.neighbour(s, 0, core::Side::HIGH);
-          const Index syp = l.neighbour(s, 1, core::Side::HIGH);
-          const Index szp = l.neighbour(s, 2, core::Side::HIGH);
-          const Index sxm = l.neighbour(s, 0, core::Side::LOW);
-          const Index sym = l.neighbour(s, 1, core::Side::LOW);
-          const Index szm = l.neighbour(s, 2, core::Side::LOW);
+          const Index sxp = l.neighbour(s, 0, core::lattice::Side::UPPER);
+          const Index syp = l.neighbour(s, 1, core::lattice::Side::UPPER);
+          const Index szp = l.neighbour(s, 2, core::lattice::Side::UPPER);
+          const Index sxm = l.neighbour(s, 0, core::lattice::Side::LOWER);
+          const Index sym = l.neighbour(s, 1, core::lattice::Side::LOWER);
+          const Index szm = l.neighbour(s, 2, core::lattice::Side::LOWER);
 
-          const Index sxp_ym = l.neighbour(sxp, 1, core::Side::LOW);
-          const Index sxp_zm = l.neighbour(sxp, 2, core::Side::LOW);
-          const Index syp_xm = l.neighbour(syp, 0, core::Side::LOW);
-          const Index syp_zm = l.neighbour(syp, 2, core::Side::LOW);
-          const Index szp_xm = l.neighbour(szp, 0, core::Side::LOW);
-          const Index szp_ym = l.neighbour(szp, 1, core::Side::LOW);
+          const Index sxp_ym = l.neighbour(sxp, 1, core::lattice::Side::LOWER);
+          const Index sxp_zm = l.neighbour(sxp, 2, core::lattice::Side::LOWER);
+          const Index syp_xm = l.neighbour(syp, 0, core::lattice::Side::LOWER);
+          const Index syp_zm = l.neighbour(syp, 2, core::lattice::Side::LOWER);
+          const Index szp_xm = l.neighbour(szp, 0, core::lattice::Side::LOWER);
+          const Index szp_ym = l.neighbour(szp, 1, core::lattice::Side::LOWER);
 
           // Forward & backward staples for U_x:
           // P_{x,+y} = Ux(s) Uy(s+x) Ux^dag(s+y) Uy^dag(s)
           // P_{x,-y} = Ux(s) Uy^dag(s+x-y) Ux^dag(s-y) Uy(s-y)
-          const auto px_py = math::plaquette(ux[s], uy[sxp], ux[syp], uy[s]).algebraProjection();
+          const auto px_py = math::plaquette(ux(s), uy(sxp), ux(syp), uy(s)).algebraProjection();
           const auto px_my =
-              (ux[s] * uy[sxp_ym].dagger() * ux[sym].dagger() * uy[sym]).algebraProjection();
-          const auto px_pz = math::plaquette(ux[s], uz[sxp], ux[szp], uz[s]).algebraProjection();
+              (ux(s) * uy(sxp_ym).dagger() * ux(sym).dagger() * uy(sym)).algebraProjection();
+          const auto px_pz = math::plaquette(ux(s), uz(sxp), ux(szp), uz(s)).algebraProjection();
           const auto px_mz =
-              (ux[s] * uz[sxp_zm].dagger() * ux[szm].dagger() * uz[szm]).algebraProjection();
+              (ux(s) * uz(sxp_zm).dagger() * ux(szm).dagger() * uz(szm)).algebraProjection();
 
-          const auto py_px = math::plaquette(uy[s], ux[syp], uy[sxp], ux[s]).algebraProjection();
+          const auto py_px = math::plaquette(uy(s), ux(syp), uy(sxp), ux(s)).algebraProjection();
           const auto py_mx =
-              (uy[s] * ux[syp_xm].dagger() * uy[sxm].dagger() * ux[sxm]).algebraProjection();
-          const auto py_pz = math::plaquette(uy[s], uz[syp], uy[szp], uz[s]).algebraProjection();
+              (uy(s) * ux(syp_xm).dagger() * uy(sxm).dagger() * ux(sxm)).algebraProjection();
+          const auto py_pz = math::plaquette(uy(s), uz(syp), uy(szp), uz(s)).algebraProjection();
           const auto py_mz =
-              (uy[s] * uz[syp_zm].dagger() * uy[szm].dagger() * uz[szm]).algebraProjection();
+              (uy(s) * uz(syp_zm).dagger() * uy(szm).dagger() * uz(szm)).algebraProjection();
 
-          const auto pz_px = math::plaquette(uz[s], ux[szp], uz[sxp], ux[s]).algebraProjection();
+          const auto pz_px = math::plaquette(uz(s), ux(szp), uz(sxp), ux(s)).algebraProjection();
           const auto pz_mx =
-              (uz[s] * ux[szp_xm].dagger() * uz[sxm].dagger() * ux[sxm]).algebraProjection();
-          const auto pz_py = math::plaquette(uz[s], uy[szp], uz[syp], uy[s]).algebraProjection();
+              (uz(s) * ux(szp_xm).dagger() * uz(sxm).dagger() * ux(sxm)).algebraProjection();
+          const auto pz_py = math::plaquette(uz(s), uy(szp), uz(syp), uy(s)).algebraProjection();
           const auto pz_my =
-              (uz[s] * uy[szp_ym].dagger() * uz[sym].dagger() * uy[sym]).algebraProjection();
+              (uz(s) * uy(szp_ym).dagger() * uz(sym).dagger() * uy(sym)).algebraProjection();
 
           for (std::size_t a = 0; a < 3; ++a) {
-            ex[s][a] += pref_x * ((px_py[a] + px_my[a]) * inv_hy2 + (px_pz[a] + px_mz[a]) * inv_hz2);
-            ey[s][a] += pref_y * ((py_px[a] + py_mx[a]) * inv_hx2 + (py_pz[a] + py_mz[a]) * inv_hz2);
-            ez[s][a] += pref_z * ((pz_px[a] + pz_mx[a]) * inv_hx2 + (pz_py[a] + pz_my[a]) * inv_hy2);
+            ex(s)[a] += pref_x * ((px_py[a] + px_my[a]) * inv_hy2 + (px_pz[a] + px_mz[a]) * inv_hz2);
+            ey(s)[a] += pref_y * ((py_px[a] + py_mx[a]) * inv_hx2 + (py_pz[a] + py_mz[a]) * inv_hz2);
+            ez(s)[a] += pref_z * ((pz_px[a] + pz_mx[a]) * inv_hx2 + (pz_py[a] + pz_my[a]) * inv_hy2);
           }
         });
   }
 
   template <typename Context>
   void apply(const Context& ctx, Config& config) const {
-    step(ctx, config, config.clock.dt());
+    step(ctx, config, config.clock.dt);
   }
 
  private:
@@ -218,9 +258,9 @@ class Su2GaussLawConstraint {
     const auto& ez = config.template field<GaugeSector, EzField>();
 
     using Index = typename std::remove_cvref_t<decltype(ex)>::index;
-    constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(ex)>::placement;
+    constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(ex)>::field::placement;
 
-    const double total_sites = core::configuration::sumOverOwnedElements<kPlacement>(
+    const double total_sites = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index) { return 1.0; });
     if (total_sites <= 0.0) return 0.0;
 
@@ -228,20 +268,20 @@ class Su2GaussLawConstraint {
     const double inv_hy = 1.0 / l.spacing(1);
     const double inv_hz = 1.0 / l.spacing(2);
 
-    const double sum_sq = core::configuration::sumOverOwnedElements<kPlacement>(
+    const double sum_sq = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          const Index sxm = l.neighbour(s, 0, core::Side::LOW);
-          const Index sym = l.neighbour(s, 1, core::Side::LOW);
-          const Index szm = l.neighbour(s, 2, core::Side::LOW);
+          const Index sxm = l.neighbour(s, 0, core::lattice::Side::LOWER);
+          const Index sym = l.neighbour(s, 1, core::lattice::Side::LOWER);
+          const Index szm = l.neighbour(s, 2, core::lattice::Side::LOWER);
 
-          const auto ex_tr = ux[sxm].dagger().adjointRotate(ex[sxm]);
-          const auto ey_tr = uy[sym].dagger().adjointRotate(ey[sym]);
-          const auto ez_tr = uz[szm].dagger().adjointRotate(ez[szm]);
+          const auto ex_tr = ux(sxm).dagger().adjointRotate(ex(sxm));
+          const auto ey_tr = uy(sym).dagger().adjointRotate(ey(sym));
+          const auto ez_tr = uz(szm).dagger().adjointRotate(ez(szm));
 
           double g2 = 0.0;
           for (std::size_t a = 0; a < 3; ++a) {
-            const double ga = (ex[s][a] - ex_tr[a]) * inv_hx + (ey[s][a] - ey_tr[a]) * inv_hy +
-                              (ez[s][a] - ez_tr[a]) * inv_hz;
+            const double ga = (ex(s)[a] - ex_tr[a]) * inv_hx + (ey(s)[a] - ey_tr[a]) * inv_hy +
+                              (ez(s)[a] - ez_tr[a]) * inv_hz;
             g2 += ga * ga;
           }
           return g2;

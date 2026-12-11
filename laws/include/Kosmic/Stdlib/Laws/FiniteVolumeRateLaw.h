@@ -1,5 +1,8 @@
 #pragma once
 
+#include <Kosmic/Lattice/Index.h>
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -9,6 +12,43 @@
 
 #include "Kosmic/Configuration/FieldConfiguration.h"
 #include "Kosmic/Law/DynamicalLaw.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::laws {
 
@@ -48,23 +88,23 @@ class FiniteVolumeRateLaw {
     using Lattice = std::remove_cvref_t<decltype(l)>;
     using Index = typename std::remove_cvref_t<decltype(u)>::index;
     constexpr std::size_t D = Lattice::dimension;
-    constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(u)>::placement;
+    constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(u)>::field::placement;
     const FluxFn flux_fn = flux_fn_;
 
-    core::configuration::forEachOwnedElement<kPlacement>(
+    kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
           double rhs = 0.0;
           for (std::size_t axis = 0; axis < D; ++axis) {
-            const Index sm1 = l.neighbour(s, axis, core::Side::LOW);
-            const Index sm2 = l.neighbour(sm1, axis, core::Side::LOW);
-            const Index sp1 = l.neighbour(s, axis, core::Side::HIGH);
-            const Index sp2 = l.neighbour(sp1, axis, core::Side::HIGH);
+            const Index sm1 = l.neighbour(s, axis, core::lattice::Side::LOWER);
+            const Index sm2 = l.neighbour(sm1, axis, core::lattice::Side::LOWER);
+            const Index sp1 = l.neighbour(s, axis, core::lattice::Side::UPPER);
+            const Index sp2 = l.neighbour(sp1, axis, core::lattice::Side::UPPER);
 
-            const double um2 = static_cast<double>(u[sm2]);
-            const double um1 = static_cast<double>(u[sm1]);
-            const double u0 = static_cast<double>(u[s]);
-            const double up1 = static_cast<double>(u[sp1]);
-            const double up2 = static_cast<double>(u[sp2]);
+            const double um2 = static_cast<double>(u(sm2));
+            const double um1 = static_cast<double>(u(sm1));
+            const double u0 = static_cast<double>(u(s));
+            const double up1 = static_cast<double>(u(sp1));
+            const double up2 = static_cast<double>(u(sp2));
 
             const double slope_m1 = detail::minmod(u0 - um1, um1 - um2);
             const double slope_0 = detail::minmod(up1 - u0, u0 - um1);
@@ -82,7 +122,7 @@ class FiniteVolumeRateLaw {
             const double f_minus = hllFlux(um1 + 0.5 * slope_m1, u0 - 0.5 * slope_0);
             rhs -= (f_plus - f_minus) / l.spacing(axis);
           }
-          du[s] = rhs;
+          du(s) = rhs;
         });
   }
 

@@ -32,3 +32,19 @@ target_link_libraries(kosmic_stdlib INTERFACE
   Kosmic::Stdlib::Relativity
   Kosmic::Stdlib::Stage
 )
+
+option(KOSMIC_STDLIB_BUILD_TESTS "Build kosmic-stdlib tests" OFF)
+if(KOSMIC_STDLIB_BUILD_TESTS)
+  enable_testing()
+  foreach(test_name
+    FullStdlibIntegrationTests
+    GrfAndPowerSpectrumTests
+    MultigridAndImexEvolverTests
+    OperatorsGaugeBackgroundTests
+    TopologicalAndEnergyTests
+  )
+    add_executable(${test_name} tests/${test_name}.cc)
+    target_link_libraries(${test_name} PRIVATE Kosmic::Stdlib Kosmic::Core)
+    add_test(NAME ${test_name} COMMAND ${test_name})
+  endforeach()
+endif()

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <Kosmic/Lattice/Index.h>
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <cmath>
 #include <cstddef>
 #include <string_view>
@@ -10,6 +13,43 @@
 #include "Kosmic/Stage/Constraint.h"
 #include "Kosmic/Stdlib/Operators/CovariantAndVectorOperators.h"
 #include "Kosmic/Strategy/Strategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::gauge {
 
@@ -37,28 +77,28 @@ class AbelianElectricDrift {
   template <typename Context>
   void step(const Context& ctx, Config& config, double dt) const {
     const auto& l = config.lattice();
-    auto& ax = config.template field<GaugeSector, AxField>();
-    auto& ay = config.template field<GaugeSector, AyField>();
-    auto& az = config.template field<GaugeSector, AzField>();
+    const auto& ax = config.template field<GaugeSector, AxField>();
+    const auto& ay = config.template field<GaugeSector, AyField>();
+    const auto& az = config.template field<GaugeSector, AzField>();
     const auto& ex = config.template field<GaugeSector, ExField>();
     const auto& ey = config.template field<GaugeSector, EyField>();
     const auto& ez = config.template field<GaugeSector, EzField>();
 
     using Index = typename std::remove_cvref_t<decltype(ax)>::index;
-    constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(ax)>::placement;
+    constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(ax)>::field::placement;
     const double coeff = dt * electric_scale_;
 
-    core::configuration::forEachOwnedElement<kPlacement>(
+    kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          ax[s] += coeff * ex[s];
-          ay[s] += coeff * ey[s];
-          az[s] += coeff * ez[s];
+          ax(s) += coeff * ex(s);
+          ay(s) += coeff * ey(s);
+          az(s) += coeff * ez(s);
         });
   }
 
   template <typename Context>
   void apply(const Context& ctx, Config& config) const {
-    step(ctx, config, config.clock.dt());
+    step(ctx, config, config.clock.dt);
   }
 
   void setElectricScale(double scale) noexcept { electric_scale_ = scale; }
@@ -103,21 +143,21 @@ class AbelianPlaquetteKick {
     const auto& ax = config.template field<GaugeSector, AxField>();
     const auto& ay = config.template field<GaugeSector, AyField>();
     const auto& az = config.template field<GaugeSector, AzField>();
-    auto& ex = config.template field<GaugeSector, ExField>();
-    auto& ey = config.template field<GaugeSector, EyField>();
-    auto& ez = config.template field<GaugeSector, EzField>();
+    const auto& ex = config.template field<GaugeSector, ExField>();
+    const auto& ey = config.template field<GaugeSector, EyField>();
+    const auto& ez = config.template field<GaugeSector, EzField>();
 
     using Index = typename std::remove_cvref_t<decltype(ex)>::index;
-    constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(ex)>::placement;
+    constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(ex)>::field::placement;
     const double coeff = dt * magnetic_scale_;
 
-    core::configuration::forEachOwnedElement<kPlacement>(
+    kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
           using operators::FieldStrengthForward;
 
-          const Index sxm = l.neighbour(s, 0, core::Side::LOW);
-          const Index sym = l.neighbour(s, 1, core::Side::LOW);
-          const Index szm = l.neighbour(s, 2, core::Side::LOW);
+          const Index sxm = l.neighbour(s, 0, core::lattice::Side::LOWER);
+          const Index sym = l.neighbour(s, 1, core::lattice::Side::LOWER);
+          const Index szm = l.neighbour(s, 2, core::lattice::Side::LOWER);
 
           const double inv_hx = 1.0 / l.spacing(0);
           const double inv_hy = 1.0 / l.spacing(1);
@@ -141,15 +181,15 @@ class AbelianPlaquetteKick {
           const double f_yz_ym = FieldStrengthForward::apply(l, ay, az, sym, 1, 2);
           const double force_z = ((f_xz_c - f_xz_xm) * inv_hx + (f_yz_c - f_yz_ym) * inv_hy);
 
-          ex[s] += coeff * force_x;
-          ey[s] += coeff * force_y;
-          ez[s] += coeff * force_z;
+          ex(s) += coeff * force_x;
+          ey(s) += coeff * force_y;
+          ez(s) += coeff * force_z;
         });
   }
 
   template <typename Context>
   void apply(const Context& ctx, Config& config) const {
-    step(ctx, config, config.clock.dt());
+    step(ctx, config, config.clock.dt);
   }
 
   void setMagneticScale(double scale) noexcept { magnetic_scale_ = scale; }
@@ -168,16 +208,21 @@ template <typename GaugeSector, typename ExField, typename EyField, typename EzF
           typename MatterSector = void, typename PhiField = void, typename PiField = void>
 class AbelianGaussLawConstraint {
  public:
-  using reads = std::conditional_t<
-      std::is_void_v<MatterSector>,
-      core::law::ReadSet<core::law::Reads<GaugeSector, ExField, core::law::Star<1>>,
-                         core::law::Reads<GaugeSector, EyField, core::law::Star<1>>,
-                         core::law::Reads<GaugeSector, EzField, core::law::Star<1>>>,
-      core::law::ReadSet<core::law::Reads<GaugeSector, ExField, core::law::Star<1>>,
-                         core::law::Reads<GaugeSector, EyField, core::law::Star<1>>,
-                         core::law::Reads<GaugeSector, EzField, core::law::Star<1>>,
-                         core::law::Reads<MatterSector, PhiField, core::law::Point>,
-                         core::law::Reads<MatterSector, PiField, core::law::Point>>>;
+  template <typename MS, typename PF, typename PiF>
+  struct ReadsHelper {
+    using type = core::law::ReadSet<core::law::Reads<GaugeSector, ExField, core::law::Star<1>>,
+                                    core::law::Reads<GaugeSector, EyField, core::law::Star<1>>,
+                                    core::law::Reads<GaugeSector, EzField, core::law::Star<1>>,
+                                    core::law::Reads<MS, PF, core::law::Point>,
+                                    core::law::Reads<MS, PiF, core::law::Point>>;
+  };
+  template <typename PF, typename PiF>
+  struct ReadsHelper<void, PF, PiF> {
+    using type = core::law::ReadSet<core::law::Reads<GaugeSector, ExField, core::law::Star<1>>,
+                                    core::law::Reads<GaugeSector, EyField, core::law::Star<1>>,
+                                    core::law::Reads<GaugeSector, EzField, core::law::Star<1>>>;
+  };
+  using reads = typename ReadsHelper<MatterSector, PhiField, PiField>::type;
 
   static constexpr std::string_view name = "abelian_gauss_law_l2";
 
@@ -196,14 +241,14 @@ class AbelianGaussLawConstraint {
     const auto& ez = config.template field<GaugeSector, EzField>();
 
     using Index = typename std::remove_cvref_t<decltype(ex)>::index;
-    constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(ex)>::placement;
+    constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(ex)>::field::placement;
 
-    const double total_sites = core::configuration::sumOverOwnedElements<kPlacement>(
+    const double total_sites = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index) { return 1.0; });
     if (total_sites <= 0.0) return 0.0;
 
     if constexpr (std::is_void_v<MatterSector>) {
-      const double div_sq = core::configuration::sumOverOwnedElements<kPlacement>(
+      const double div_sq = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
           ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
             const double d = operators::DivergenceBackward3D::apply(l, ex, ey, ez, s);
             return d * d;
@@ -215,7 +260,7 @@ class AbelianGaussLawConstraint {
       const double g = g_;
       const double cscale = charge_scale_;
 
-      const double res_sq = core::configuration::sumOverOwnedElements<kPlacement>(
+      const double res_sq = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
           ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
             const double d = operators::DivergenceBackward3D::apply(l, ex, ey, ez, s);
             const double rho = cscale * operators::U1CovariantOperators::chargeDensity(phi, pi, s, g);
@@ -223,13 +268,13 @@ class AbelianGaussLawConstraint {
             return r * r;
           });
 
-      const double div_sq = core::configuration::sumOverOwnedElements<kPlacement>(
+      const double div_sq = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
           ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
             const double d = operators::DivergenceBackward3D::apply(l, ex, ey, ez, s);
             return d * d;
           });
 
-      const double rho_sq = core::configuration::sumOverOwnedElements<kPlacement>(
+      const double rho_sq = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
           ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
             const double rho = cscale * operators::U1CovariantOperators::chargeDensity(phi, pi, s, g);
             return rho * rho;

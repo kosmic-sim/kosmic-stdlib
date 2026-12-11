@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -10,6 +12,43 @@
 #include "Kosmic/Law/DynamicalLaw.h"
 #include "Kosmic/Stage/Constraint.h"
 #include "Kosmic/Stdlib/Gw/PassiveGwStrategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::relativity {
 
@@ -101,21 +140,21 @@ class AdmHamiltonianConstraint {
     const auto& rho = config.template field<MatterSector, EnergyDensityField>();
 
     using Index = typename std::remove_cvref_t<decltype(gamma)>::index;
-    constexpr core::Placement kP = std::remove_cvref_t<decltype(gamma)>::placement;
+    constexpr core::lattice::LatticePlacement kP = std::remove_cvref_t<decltype(gamma)>::field::placement;
 
-    const double total_sites = core::configuration::sumOverOwnedElements<kP>(
+    const double total_sites = kosmic::stdlib::detail::sumOverPhysicalElements<kP>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index) { return 1.0; });
     if (total_sites <= 0.0) return 0.0;
 
     const double two_inv_mpl2 = 2.0 / (m_pl_ * m_pl_);
-    const double sum_sq = core::configuration::sumOverOwnedElements<kP>(
+    const double sum_sq = kosmic::stdlib::detail::sumOverPhysicalElements<kP>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          const MetricTensor3 g_inv = inverse3(gamma[s]);
-          const double tr_k = trace3(g_inv, k_ext[s]);
-          const double k_ij_kij = contractSq3(g_inv, k_ext[s]);
+          const MetricTensor3 g_inv = inverse3(gamma(s));
+          const double tr_k = trace3(g_inv, k_ext(s));
+          const double k_ij_kij = contractSq3(g_inv, k_ext(s));
           const double h =
-              static_cast<double>(ricci[s]) + tr_k * tr_k - k_ij_kij -
-              two_inv_mpl2 * static_cast<double>(rho[s]);
+              static_cast<double>(ricci(s)) + tr_k * tr_k - k_ij_kij -
+              two_inv_mpl2 * static_cast<double>(rho(s));
           return h * h;
         });
 

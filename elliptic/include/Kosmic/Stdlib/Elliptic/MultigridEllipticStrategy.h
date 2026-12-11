@@ -1,5 +1,8 @@
 #pragma once
 
+#include <Kosmic/Lattice/Index.h>
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -13,6 +16,43 @@
 #include "Kosmic/Law/DynamicalLaw.h"
 #include "Kosmic/Stage/Constraint.h"
 #include "Kosmic/Strategy/Strategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::elliptic {
 
@@ -261,7 +301,7 @@ class MultigridEllipticStrategy {
       core::law::Reads<SourceSector, SourceField, core::law::Point>,
       core::law::Reads<SolutionSector, SolutionField, core::law::Star<1>>>;
   using writes = core::law::WriteSet<
-      core::law::AccumulatesCoordinate<SolutionSector, SolutionField>>;
+      core::law::AccumulatesRate<SolutionSector, SolutionField>>;
 
   explicit MultigridEllipticStrategy(MultigridEllipticConfig cfg = {}) : cfg_(cfg) {}
 
@@ -274,10 +314,10 @@ class MultigridEllipticStrategy {
       throw std::invalid_argument("MultigridEllipticStrategy: screening_mass_sq must be >= 0.");
     }
 
-    auto& sol = config.template field<SolutionSector, SolutionField>();
+    const auto& sol = config.template field<SolutionSector, SolutionField>();
     const auto& src = config.template field<SourceSector, SourceField>();
     using Index = typename std::remove_cvref_t<decltype(sol)>::index;
-    constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(sol)>::placement;
+    constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(sol)>::field::placement;
 
     ensureHierarchy(l);
     auto& fine = levels_.front();
@@ -287,10 +327,10 @@ class MultigridEllipticStrategy {
     const bool warm = cfg_.warm_start;
     double* fine_u = fine.u.data();
     double* fine_rhs = fine.rhs.data();
-    core::configuration::forEachOwnedElement<kPlacement>(
+    kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          fine_rhs[s] = rhs_scale * static_cast<double>(src[s]);
-          fine_u[s] = warm ? static_cast<double>(sol[s]) : 0.0;
+          fine_rhs[s.value] = rhs_scale * static_cast<double>(src(s));
+          fine_u[s.value] = warm ? static_cast<double>(sol(s)) : 0.0;
         });
 
     if (cfg_.screening_mass_sq == 0.0) {
@@ -319,10 +359,10 @@ class MultigridEllipticStrategy {
     }
 
     // Scatter converged solution back into FieldConfiguration via core owned traversal.
-    using SolValue = typename std::remove_cvref_t<decltype(sol)>::value_type;
-    core::configuration::forEachOwnedElement<kPlacement>(
+    using SolValue = typename std::remove_cvref_t<decltype(sol)>::valueType;
+    kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          sol[s] = static_cast<SolValue>(fine_u[s]);
+          sol(s) = static_cast<SolValue>(fine_u[s.value]);
         });
 
     last_stats_ = stats;
@@ -397,7 +437,7 @@ class EllipticResidualConstraint {
     using Lattice = std::remove_cvref_t<decltype(l)>;
     using Index = typename std::remove_cvref_t<decltype(u)>::index;
     constexpr std::size_t D = Lattice::dimension;
-    constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(u)>::placement;
+    constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(u)>::field::placement;
 
     std::array<double, D> inv_h2{};
     for (std::size_t axis = 0; axis < D; ++axis) {
@@ -405,33 +445,33 @@ class EllipticResidualConstraint {
       inv_h2[axis] = 1.0 / (h * h);
     }
 
-    const double total_sites = core::configuration::sumOverOwnedElements<kPlacement>(
+    const double total_sites = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index) { return 1.0; });
     if (total_sites <= 0.0) return 0.0;
 
     const double rhs_scale = rhs_scale_;
     double rhs_mean = 0.0;
     if (screening_mass_sq_ == 0.0) {
-      const double rhs_sum = core::configuration::sumOverOwnedElements<kPlacement>(
+      const double rhs_sum = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
           ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-            return rhs_scale * static_cast<double>(f[s]);
+            return rhs_scale * static_cast<double>(f(s));
           });
       rhs_mean = rhs_sum / total_sites;
     }
 
     const double mu_sq = screening_mass_sq_;
-    const double sum_sq = core::configuration::sumOverOwnedElements<kPlacement>(
+    const double sum_sq = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
         ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-          const double uc = static_cast<double>(u[s]);
+          const double uc = static_cast<double>(u(s));
           double lap = 0.0;
           for (std::size_t axis = 0; axis < D; ++axis) {
-            const Index sm = l.neighbour(s, axis, core::Side::LOW);
-            const Index sp = l.neighbour(s, axis, core::Side::HIGH);
-            lap += (static_cast<double>(u[sm]) + static_cast<double>(u[sp]) - 2.0 * uc) *
+            const Index sm = l.neighbour(s, axis, core::lattice::Side::LOWER);
+            const Index sp = l.neighbour(s, axis, core::lattice::Side::UPPER);
+            lap += (static_cast<double>(u(sm)) + static_cast<double>(u(sp)) - 2.0 * uc) *
                    inv_h2[axis];
           }
           const double lhs = lap - mu_sq * uc;
-          const double rhs = rhs_scale * static_cast<double>(f[s]) - rhs_mean;
+          const double rhs = rhs_scale * static_cast<double>(f(s)) - rhs_mean;
           const double r = lhs - rhs;
           return r * r;
         });

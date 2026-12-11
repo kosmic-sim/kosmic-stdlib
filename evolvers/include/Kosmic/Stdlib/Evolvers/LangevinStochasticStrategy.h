@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +11,43 @@
 #include "Kosmic/Configuration/FieldConfiguration.h"
 #include "Kosmic/Law/DynamicalLaw.h"
 #include "Kosmic/Strategy/Strategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::evolvers {
 
@@ -37,12 +76,12 @@ class LangevinThermostatStrategy {
   template <typename Context>
   void step(const Context& ctx, Config& config, double dt) {
     const auto& l = config.lattice();
-    auto& pi = config.template field<Sector, PiField>();
+    const auto& pi = config.template field<Sector, PiField>();
 
     using Lattice = std::remove_cvref_t<decltype(l)>;
     using Index = typename std::remove_cvref_t<decltype(pi)>::index;
     constexpr std::size_t D = Lattice::dimension;
-    constexpr core::Placement kP = std::remove_cvref_t<decltype(pi)>::placement;
+    constexpr core::lattice::LatticePlacement kP = std::remove_cvref_t<decltype(pi)>::field::placement;
 
     double cell_vol = 1.0;
     for (std::size_t axis = 0; axis < D; ++axis) cell_vol *= l.spacing(axis);
@@ -55,25 +94,25 @@ class LangevinThermostatStrategy {
     const double noise_std = std::sqrt(noise_var > 0.0 ? noise_var : 0.0);
 
     if (noise_std == 0.0) {
-      core::configuration::forEachOwnedElement<kP>(
-          ctx.backend(), l, KOSMIC_LAMBDA(Index s) { pi[s] *= decay; });
+      kosmic::stdlib::detail::forEachPhysicalElement<kP>(
+          ctx.backend(), l, KOSMIC_LAMBDA(Index s) { pi(s) *= decay; });
       return;
     }
 
     // Deterministic per-site noise generation using the stateful PRNG stream.
     std::normal_distribution<double> normal(0.0, noise_std);
-    const std::size_t n = pi.size();
+    const std::size_t n = pi.slots();
     std::vector<double> xi(n);
     for (std::size_t i = 0; i < n; ++i) xi[i] = normal(rng_);
 
     const double* xi_ptr = xi.data();
-    core::configuration::forEachOwnedElement<kP>(
-        ctx.backend(), l, KOSMIC_LAMBDA(Index s) { pi[s] = decay * pi[s] + xi_ptr[s]; });
+    kosmic::stdlib::detail::forEachPhysicalElement<kP>(
+        ctx.backend(), l, KOSMIC_LAMBDA(Index s) { pi(s) = decay * pi(s) + xi_ptr[s.value]; });
   }
 
   template <typename Context>
   void apply(const Context& ctx, Config& config) {
-    step(ctx, config, config.clock.dt());
+    step(ctx, config, config.clock.dt);
   }
 
   [[nodiscard]] const LangevinThermostatConfig& config() const noexcept { return cfg_; }

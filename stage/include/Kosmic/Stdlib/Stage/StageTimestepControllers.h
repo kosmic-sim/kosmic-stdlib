@@ -29,7 +29,7 @@ class CflTimestepController {
       h_min = std::min(h_min, l.spacing(axis));
     }
     const double dt_cfl = cfl_ * h_min / (std::max(max_speed_, 1.0e-30) * std::sqrt(double(D)));
-    config.clock.setDt(std::clamp(dt_cfl, min_dt_, max_dt_));
+    config.clock.dt = std::clamp(dt_cfl, min_dt_, max_dt_);
   }
 
  private:
@@ -55,7 +55,7 @@ class HubbleTimestepController {
   void update(const Context& ctx, Config& config) const {
     const double h = std::abs(static_cast<double>(hubble_fn_(ctx, config)));
     const double dt_h = (h > 1.0e-30) ? (fraction_ / h) : max_dt_;
-    config.clock.setDt(std::clamp(dt_h, min_dt_, max_dt_));
+    config.clock.dt = std::clamp(dt_h, min_dt_, max_dt_);
   }
 
  private:
@@ -65,7 +65,7 @@ class HubbleTimestepController {
   double max_dt_ = 1.0;
 };
 
-/// Composes multiple `TimestepController`s and sets `config.clock.dt()` to the minimum proposed dt.
+/// Composes multiple `TimestepController`s and sets `config.clock.dt` to the minimum proposed dt.
 /// Satisfies `kosmic::core::stage::TimestepController<Self, Config, Context>`.
 template <typename... Controllers>
 class MinTimestepController {
@@ -80,13 +80,13 @@ class MinTimestepController {
           (
               [&] {
                 c.update(ctx, config);
-                best_dt = std::min(best_dt, config.clock.dt());
+                best_dt = std::min(best_dt, config.clock.dt);
               }(),
               ...);
         },
         ctrls_);
     if (std::isfinite(best_dt)) {
-      config.clock.setDt(best_dt);
+      config.clock.dt = best_dt;
     }
   }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
@@ -10,6 +12,43 @@
 #include "Kosmic/Configuration/FieldConfiguration.h"
 #include "Kosmic/Law/DynamicalLaw.h"
 #include "Kosmic/Strategy/Strategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::evolvers {
 
@@ -35,6 +74,13 @@ struct StrangImexStepStats {
 };
 
 namespace detail {
+
+template <typename Config, typename... Items>
+auto cloneWriteTuple(const Config& config, core::law::WriteSet<Items...>) {
+  return std::make_tuple(
+      config.template field<typename Items::sector, typename Items::field>().clone()...);
+}
+
 
 template <typename Step, typename Context, typename Config>
 concept HasStepMethod = requires(Step& step, const Context& ctx, Config& cfg, double dt) {
@@ -63,33 +109,33 @@ void copyFieldToStorage(const Context& ctx, const Config& config, Storage& dst) 
   const auto& l = config.lattice();
   const auto& src = config.template field<typename WriteItem::sector, typename WriteItem::field>();
   using Index = typename std::remove_cvref_t<decltype(src)>::index;
-  constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(src)>::placement;
+  constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(src)>::field::placement;
 
-  core::configuration::forEachOwnedElement<kPlacement>(
-      ctx.backend(), l, KOSMIC_LAMBDA(Index s) { dst[s] = src[s]; });
+  kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
+      ctx.backend(), l, KOSMIC_LAMBDA(Index s) { dst(s) = src(s); });
 }
 
 template <typename WriteItem, typename Context, typename Config, typename Storage>
 void copyStorageToField(const Context& ctx, const Storage& src, Config& config) {
   const auto& l = config.lattice();
-  auto& dst = config.template field<typename WriteItem::sector, typename WriteItem::field>();
+  const auto& dst = config.template field<typename WriteItem::sector, typename WriteItem::field>();
   using Index = typename std::remove_cvref_t<decltype(dst)>::index;
-  constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(dst)>::placement;
+  constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(dst)>::field::placement;
 
-  core::configuration::forEachOwnedElement<kPlacement>(
-      ctx.backend(), l, KOSMIC_LAMBDA(Index s) { dst[s] = src[s]; });
+  kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
+      ctx.backend(), l, KOSMIC_LAMBDA(Index s) { dst(s) = src(s); });
 }
 
 template <typename WriteItem, typename Context, typename Config, typename Storage>
 void setMidpointField(const Context& ctx, const Storage& y_old, const Storage& y_cur,
                       Config& config) {
   const auto& l = config.lattice();
-  auto& dst = config.template field<typename WriteItem::sector, typename WriteItem::field>();
+  const auto& dst = config.template field<typename WriteItem::sector, typename WriteItem::field>();
   using Index = typename std::remove_cvref_t<decltype(dst)>::index;
-  constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(dst)>::placement;
+  constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(dst)>::field::placement;
 
-  core::configuration::forEachOwnedElement<kPlacement>(
-      ctx.backend(), l, KOSMIC_LAMBDA(Index s) { dst[s] = 0.5 * (y_old[s] + y_cur[s]); });
+  kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
+      ctx.backend(), l, KOSMIC_LAMBDA(Index s) { dst(s) = 0.5 * (y_old(s) + y_cur(s)); });
 }
 
 template <typename WriteItem, typename Context, typename Config, typename Storage>
@@ -99,14 +145,14 @@ template <typename WriteItem, typename Context, typename Config, typename Storag
                                                   double& out_count) {
   const auto& l = config.lattice();
   using Index = typename std::remove_cvref_t<decltype(y_cur)>::index;
-  constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(y_cur)>::placement;
+  constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(y_cur)>::field::placement;
 
-  out_count += core::configuration::sumOverOwnedElements<kPlacement>(
+  out_count += kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
       ctx.backend(), l, KOSMIC_LAMBDA(Index) { return 1.0; });
 
-  return core::configuration::sumOverOwnedElements<kPlacement>(
+  return kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
       ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-        const double r = static_cast<double>(y_cur[s] - y_old[s] - h * rate[s]);
+        const double r = static_cast<double>(y_cur(s) - y_old(s) - h * rate(s));
         return r * r;
       });
 }
@@ -117,15 +163,15 @@ void applyDiagonalNewtonUpdate(const Context& ctx, const Config& config, const S
                                double h, double damping) {
   const auto& l = config.lattice();
   using Index = typename std::remove_cvref_t<decltype(y_cur)>::index;
-  using Value = typename std::remove_cvref_t<decltype(y_cur)>::value_type;
-  constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(y_cur)>::placement;
+  using Value = typename std::remove_cvref_t<decltype(y_cur)>::valueType;
+  constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(y_cur)>::field::placement;
 
-  core::configuration::forEachOwnedElement<kPlacement>(
+  kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
       ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-        const double r = static_cast<double>(y_cur[s] - y_old[s] - h * rate[s]);
-        const double denom = 1.0 - 0.5 * h * static_cast<double>(diag_jac[s]);
+        const double r = static_cast<double>(y_cur(s) - y_old(s) - h * rate(s));
+        const double denom = 1.0 - 0.5 * h * static_cast<double>(diag_jac(s));
         const double safe_denom = (std::abs(denom) > 1.0e-12) ? denom : 1.0;
-        y_cur[s] = static_cast<Value>(static_cast<double>(y_cur[s]) - damping * (r / safe_denom));
+        y_cur(s) = static_cast<Value>(static_cast<double>(y_cur(s)) - damping * (r / safe_denom));
       });
 }
 
@@ -157,7 +203,7 @@ class StrangImexEvolver {
   using output = Config;
   using stiff_writes = typename StiffRateLaw::writes;
 
-  static_assert(core::law::IsWriteSet<stiff_writes>,
+  static_assert(core::law::IsWriteSet<stiff_writes>::value,
                 "StiffRateLaw::writes must be a kosmic::core::law::WriteSet.");
 
   StrangImexEvolver(ExplicitStep explicit_step, StiffRateLaw stiff_law,
@@ -169,7 +215,7 @@ class StrangImexEvolver {
   /// Advances fields by `dt` without mutating `config.clock`.
   template <typename Context>
   void step(const Context& ctx, Config& config, double dt) {
-    const double t0 = config.clock.time;
+    const double t0 = config.clock.t;
     const double half_dt = 0.5 * dt;
 
     StrangImexStepStats stats{};
@@ -186,12 +232,12 @@ class StrangImexEvolver {
     last_stats_ = stats;
   }
 
-  /// `core::strategy::InPlace` entry point: steps by `config.clock.dt()` and advances the clock.
+  /// `core::strategy::InPlace` entry point: steps by `config.clock.dt` and advances the clock.
   template <typename Context>
   void apply(const Context& ctx, Config& config) {
-    const double dt = config.clock.dt();
+    const double dt = config.clock.dt;
     step(ctx, config, dt);
-    config.clock.advance(dt);
+    config.clock.t += dt; ++config.clock.step;
   }
 
   [[nodiscard]] const StrangImexStepStats& lastStats() const noexcept { return last_stats_; }
@@ -210,7 +256,7 @@ class StrangImexEvolver {
       explicit_step_.step(ctx, config, dt);
     } else {
       using exp_writes = typename ExplicitStep::writes;
-      static_assert(core::law::IsWriteSet<exp_writes>,
+      static_assert(core::law::IsWriteSet<exp_writes>::value,
                     "ExplicitStep must provide step(ctx, config, dt) or a WriteSet + evaluateRates.");
       explicitRk2Midpoint<exp_writes>(ctx, config, t0, dt);
     }
@@ -219,9 +265,9 @@ class StrangImexEvolver {
   template <typename ExpWrites, typename Context>
   void explicitRk2Midpoint(const Context& ctx, Config& config, double t0, double dt) {
     using List = detail::WriteSetList<ExpWrites>;
-    auto y0 = config.template cloneFields<ExpWrites>();
-    auto k1 = config.template cloneFields<ExpWrites>();
-    auto k2 = config.template cloneFields<ExpWrites>();
+    auto y0 = detail::cloneWriteTuple(config, ExpWrites{});
+    auto k1 = detail::cloneWriteTuple(config, ExpWrites{});
+    auto k2 = detail::cloneWriteTuple(config, ExpWrites{});
 
     explicit_step_.evaluateRates(ctx, config, t0, k1);
 
@@ -231,14 +277,14 @@ class StrangImexEvolver {
           [&] {
             using Item = typename List::template item<Is>;
             const auto& l = config.lattice();
-            auto& dst = config.template field<typename Item::sector, typename Item::field>();
+            const auto& dst = config.template field<typename Item::sector, typename Item::field>();
             const auto& y0_i = std::get<Is>(y0);
             const auto& k1_i = std::get<Is>(k1);
             using Index = typename std::remove_cvref_t<decltype(dst)>::index;
-            constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(dst)>::placement;
-            core::configuration::forEachOwnedElement<kPlacement>(
+            constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(dst)>::field::placement;
+            kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
                 ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-                  dst[s] = y0_i[s] + 0.5 * dt * k1_i[s];
+                  dst(s) = y0_i(s) + 0.5 * dt * k1_i(s);
                 });
           }(),
           ...);
@@ -252,14 +298,14 @@ class StrangImexEvolver {
           [&] {
             using Item = typename List::template item<Is>;
             const auto& l = config.lattice();
-            auto& dst = config.template field<typename Item::sector, typename Item::field>();
+            const auto& dst = config.template field<typename Item::sector, typename Item::field>();
             const auto& y0_i = std::get<Is>(y0);
             const auto& k2_i = std::get<Is>(k2);
             using Index = typename std::remove_cvref_t<decltype(dst)>::index;
-            constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(dst)>::placement;
-            core::configuration::forEachOwnedElement<kPlacement>(
+            constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(dst)>::field::placement;
+            kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
                 ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-                  dst[s] = y0_i[s] + dt * k2_i[s];
+                  dst(s) = y0_i(s) + dt * k2_i(s);
                 });
           }(),
           ...);
@@ -272,10 +318,10 @@ class StrangImexEvolver {
     using List = detail::WriteSetList<stiff_writes>;
     constexpr std::size_t kNumFields = List::size;
 
-    auto y_old = config.template cloneFields<stiff_writes>();
-    auto y_cur = config.template cloneFields<stiff_writes>();
-    auto rate0 = config.template cloneFields<stiff_writes>();
-    auto diag_jac = config.template cloneFields<stiff_writes>();
+    auto y_old = detail::cloneWriteTuple(config, stiff_writes{});
+    auto y_cur = detail::cloneWriteTuple(config, stiff_writes{});
+    auto rate0 = detail::cloneWriteTuple(config, stiff_writes{});
+    auto diag_jac = detail::cloneWriteTuple(config, stiff_writes{});
 
     const double t_mid = t_start + 0.5 * h;
     bool converged = false;
@@ -311,42 +357,42 @@ class StrangImexEvolver {
                                                 decltype(diag_jac)>) {
         stiff_law_.evaluateDiagonalJacobian(ctx, config, t_mid, diag_jac);
       } else {
-        auto rate_eps = config.template cloneFields<stiff_writes>();
+        auto rate_eps = detail::cloneWriteTuple(config, stiff_writes{});
         const double fd_eps = cfg_.fd_epsilon;
         [&]<std::size_t... Is>(std::index_sequence<Is...>) {
           (
               [&] {
                 using Item = typename List::template item<Is>;
                 const auto& l = config.lattice();
-                auto& f_mid =
+                const auto& f_mid =
                     config.template field<typename Item::sector, typename Item::field>();
                 const auto& y_old_i = std::get<Is>(y_old);
                 const auto& y_cur_i = std::get<Is>(y_cur);
                 const auto& r0_i = std::get<Is>(rate0);
                 auto& jac_i = std::get<Is>(diag_jac);
                 using Index = typename std::remove_cvref_t<decltype(f_mid)>::index;
-                using Value = typename std::remove_cvref_t<decltype(f_mid)>::value_type;
-                constexpr core::Placement kPlacement =
-                    std::remove_cvref_t<decltype(f_mid)>::placement;
+                using Value = typename std::remove_cvref_t<decltype(f_mid)>::valueType;
+                constexpr core::lattice::LatticePlacement kPlacement =
+                    std::remove_cvref_t<decltype(f_mid)>::field::placement;
 
                 // Perturb field Is by eps = fd_eps * max(1, |y_mid|).
-                core::configuration::forEachOwnedElement<kPlacement>(
+                kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
                     ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-                      const double ym = 0.5 * static_cast<double>(y_old_i[s] + y_cur_i[s]);
+                      const double ym = 0.5 * static_cast<double>(y_old_i(s) + y_cur_i(s));
                       const double eps = fd_eps * (std::abs(ym) > 1.0 ? std::abs(ym) : 1.0);
-                      f_mid[s] = static_cast<Value>(ym + eps);
+                      f_mid(s) = static_cast<Value>(ym + eps);
                     });
 
                 stiff_law_.evaluateRates(ctx, config, t_mid, rate_eps);
                 const auto& re_i = std::get<Is>(rate_eps);
 
-                core::configuration::forEachOwnedElement<kPlacement>(
+                kosmic::stdlib::detail::forEachPhysicalElement<kPlacement>(
                     ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-                      const double ym = 0.5 * static_cast<double>(y_old_i[s] + y_cur_i[s]);
+                      const double ym = 0.5 * static_cast<double>(y_old_i(s) + y_cur_i(s));
                       const double eps = fd_eps * (std::abs(ym) > 1.0 ? std::abs(ym) : 1.0);
-                      jac_i[s] = static_cast<Value>(
-                          (static_cast<double>(re_i[s]) - static_cast<double>(r0_i[s])) / eps);
-                      f_mid[s] = static_cast<Value>(ym);
+                      jac_i(s) = static_cast<Value>(
+                          (static_cast<double>(re_i(s)) - static_cast<double>(r0_i(s))) / eps);
+                      f_mid(s) = static_cast<Value>(ym);
                     });
               }(),
               ...);

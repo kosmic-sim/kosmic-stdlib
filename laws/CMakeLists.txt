@@ -5,4 +5,4 @@ target_include_directories(kosmic_stdlib_laws INTERFACE
   $<INSTALL_INTERFACE:include>
 )
 target_compile_features(kosmic_stdlib_laws INTERFACE cxx_std_20)
-target_link_libraries(kosmic_stdlib_laws INTERFACE Kosmic::Stdlib::Operators Kosmic::Stdlib::Math)
+target_link_libraries(kosmic_stdlib_laws INTERFACE Kosmic::Stdlib::Operators Kosmic::Stdlib::Math Kosmic::Configuration Kosmic::Law Kosmic::Lattice)

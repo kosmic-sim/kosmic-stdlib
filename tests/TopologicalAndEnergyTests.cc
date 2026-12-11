@@ -6,6 +6,15 @@
 #include <numbers>
 
 #include "Kosmic/Configuration/FieldConfiguration.h"
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Context/SingleProcessContext.h>
+#include <Kosmic/Execution/Serial.h>
+#include <Kosmic/Lattice/UniformLattice.h>
+#include <Kosmic/Spacetime/Geometry.h>
+#include <Kosmic/Spacetime/Spacetime.h>
+#include <Kosmic/Theory/Field.h>
+#include <Kosmic/Theory/Sector.h>
+
 #include "Kosmic/Stdlib/Diagnostics/EnergyBudgetMapping.h"
 #include "Kosmic/Stdlib/Diagnostics/TopologicalWindingMapping.h"
 #include "Kosmic/Strategy/Strategy.h"
@@ -17,50 +26,51 @@ using namespace kosmic::core::configuration;
 using namespace kosmic::core::lattice;
 using namespace kosmic::stdlib::diagnostics;
 
-struct HiggsSector {};
-struct PhiReField {
-  using value_type = double;
-  static constexpr Placement placement = Placement::SITE;
-};
-struct PhiImField {
-  using value_type = double;
-  static constexpr Placement placement = Placement::SITE;
-};
-struct PhiComplexField {
-  using value_type = std::complex<double>;
-  static constexpr Placement placement = Placement::SITE;
-};
-struct PiField {
-  using value_type = double;
-  static constexpr Placement placement = Placement::SITE;
-};
 
-using RealPairConfig =
-    FieldConfiguration<UniformLattice<3>, SerialBackend,
-                       SectorFieldEntry<HiggsSector, PhiReField, UniformLattice<3>, SerialBackend>,
-                       SectorFieldEntry<HiggsSector, PhiImField, UniformLattice<3>, SerialBackend>,
-                       SectorFieldEntry<HiggsSector, PiField, UniformLattice<3>, SerialBackend>>;
+using TestSpacetime = kosmic::core::theory::Spacetime<3, kosmic::core::theory::MetricSignature::MOSTLY_PLUS>;
+using TestGeometry = kosmic::core::spacetime::EuclideanGeometry<TestSpacetime>;
+using Lattice3D = kosmic::core::lattice::UniformLattice<TestGeometry>;
+using TestBackend = kosmic::core::execution::SerialBackend;
+using TestContext = kosmic::core::context::SerialContext<3>;
 
-using ComplexConfig = FieldConfiguration<
-    UniformLattice<3>, SerialBackend,
-    SectorFieldEntry<HiggsSector, PhiComplexField, UniformLattice<3>, SerialBackend>>;
+inline Lattice3D makePeriodicLattice(std::array<std::size_t, 3> extents,
+                                     std::array<double, 3> spacing) {
+  kosmic::core::spacetime::CoordinateDomain<3> dom{};
+  for (std::size_t a = 0; a < 3; ++a) {
+    dom.lower[a] = 0.0;
+    dom.upper[a] = static_cast<double>(extents[a]) * spacing[a];
+    dom.periodic[a] = true;
+  }
+  return Lattice3D(TestGeometry(dom), extents);
+}
+
+using PhiReField = theory::Field<"phi_re", LatticePlacement::SITE, double>;
+using PhiImField = theory::Field<"phi_im", LatticePlacement::SITE, double>;
+using PhiComplexField = theory::Field<"phi_complex", LatticePlacement::SITE, std::complex<double>>;
+using PiField = theory::Field<"pi", LatticePlacement::SITE, double>;
+
+using HiggsRealSector = theory::Sector<"higgs_real", theory::FieldSet<PhiReField, PhiImField, PiField>>;
+using HiggsComplexSector = theory::Sector<"higgs_complex", theory::FieldSet<PhiComplexField>>;
+
+using RealPairConfig = FieldConfiguration<Lattice3D, TestBackend, HiggsRealSector>;
+using ComplexConfig = FieldConfiguration<Lattice3D, TestBackend, HiggsComplexSector>;
 
 using RealWindingMap =
-    TopologicalWindingMapping<RealPairConfig, HiggsSector, PhiReField, HiggsSector, PhiImField>;
-using ComplexWindingMap = TopologicalWindingMapping<ComplexConfig, HiggsSector, PhiComplexField>;
-using EnergyMap = EnergyBudgetMapping<RealPairConfig, HiggsSector, PhiReField, HiggsSector, PiField,
+    TopologicalWindingMapping<RealPairConfig, HiggsRealSector, PhiReField, HiggsRealSector, PhiImField>;
+using ComplexWindingMap = TopologicalWindingMapping<ComplexConfig, HiggsComplexSector, PhiComplexField>;
+using EnergyMap = EnergyBudgetMapping<RealPairConfig, HiggsRealSector, PhiReField, HiggsRealSector, PiField,
                                       QuadraticPotential>;
 
 // Compile-time core concept checks.
-static_assert(strategy::Mapping<RealWindingMap, SingleProcessContext>);
-static_assert(strategy::Mapping<ComplexWindingMap, SingleProcessContext>);
-static_assert(strategy::Mapping<EnergyMap, SingleProcessContext>);
+static_assert(strategy::Mapping<RealWindingMap, TestContext>);
+static_assert(strategy::Mapping<ComplexWindingMap, TestContext>);
+static_assert(strategy::Mapping<EnergyMap, TestContext>);
 
 void testVortexAntiVortexPairPeriodic() {
-  SingleProcessContext ctx{};
+  TestContext ctx{TestBackend{}};
   constexpr std::size_t N = 16;
   constexpr double h = 0.5;
-  RealPairConfig cfg(UniformLattice<3>({N, N, N}, {h, h, h}));
+  RealPairConfig cfg(ctx.backend(), makePeriodicLattice({N, N, N}, {h, h, h}));
   const auto& l = cfg.lattice();
 
   // Place a straight +1 vortex at (x1, y1) and -1 anti-vortex at (x2, y2) running along z.
@@ -71,8 +81,8 @@ void testVortexAntiVortexPairPeriodic() {
   const double x2 = 12.25;
   const double y2 = 8.25;
 
-  auto& re = cfg.field<HiggsSector, PhiReField>();
-  auto& im = cfg.field<HiggsSector, PhiImField>();
+  const auto& re = cfg.field<HiggsRealSector, PhiReField>();
+  const auto& im = cfg.field<HiggsRealSector, PhiImField>();
   for (std::size_t i = 0; i < N; ++i) {
     const double x = static_cast<double>(i);
     for (std::size_t j = 0; j < N; ++j) {
@@ -81,9 +91,9 @@ void testVortexAntiVortexPairPeriodic() {
       const double c = std::cos(theta);
       const double s = std::sin(theta);
       for (std::size_t k = 0; k < N; ++k) {
-        const std::size_t idx = l.linearIndex({i, j, k});
-        re[idx] = c;
-        im[idx] = s;
+        const auto idx = l.linear(GlobalMultiIndex<3>{{i, j, k}});
+        re(idx) = c;
+        im(idx) = s;
       }
     }
   }
@@ -104,12 +114,12 @@ void testVortexAntiVortexPairPeriodic() {
 }
 
 void testComplexSingleFieldSpecialization() {
-  SingleProcessContext ctx{};
+  TestContext ctx{TestBackend{}};
   constexpr std::size_t N = 8;
-  ComplexConfig cfg(UniformLattice<3>({N, N, N}, {1.0, 1.0, 1.0}));
+  ComplexConfig cfg(ctx.backend(), makePeriodicLattice({N, N, N}, {1.0, 1.0, 1.0}));
   const auto& l = cfg.lattice();
 
-  auto& psi = cfg.field<HiggsSector, PhiComplexField>();
+  const auto& psi = cfg.field<HiggsComplexSector, PhiComplexField>();
   for (std::size_t i = 0; i < N; ++i) {
     for (std::size_t j = 0; j < N; ++j) {
       const double theta =
@@ -117,7 +127,7 @@ void testComplexSingleFieldSpecialization() {
           std::atan2(static_cast<double>(j) - 4.25, static_cast<double>(i) - 6.25);
       const std::complex<double> z(std::cos(theta), std::sin(theta));
       for (std::size_t k = 0; k < N; ++k) {
-        psi[l.linearIndex({i, j, k})] = z;
+        psi(l.linear(GlobalMultiIndex<3>{{i, j, k}})) = z;
       }
     }
   }
@@ -131,19 +141,19 @@ void testComplexSingleFieldSpecialization() {
 }
 
 void testEnergyBudgetAndEquationOfState() {
-  SingleProcessContext ctx{};
+  TestContext ctx{TestBackend{}};
   constexpr std::size_t N = 16;
   constexpr double h = 0.25;
-  RealPairConfig cfg(UniformLattice<3>({N, N, N}, {h, h, h}));
+  RealPairConfig cfg(ctx.backend(), makePeriodicLattice({N, N, N}, {h, h, h}));
   const auto& l = cfg.lattice();
 
-  auto& phi = cfg.field<HiggsSector, PhiReField>();
-  auto& pi = cfg.field<HiggsSector, PiField>();
+  const auto& phi = cfg.field<HiggsRealSector, PhiReField>();
+  const auto& pi = cfg.field<HiggsRealSector, PiField>();
 
   // Case A: Pure potential (slow-roll inflation limit) => w = -1.
-  for (std::size_t s = 0; s < phi.size(); ++s) {
-    phi[s] = 2.0;
-    pi[s] = 0.0;
+  for (std::size_t s = 0; s < phi.slots(); ++s) {
+    phi(GlobalSite{s}) = 2.0;
+    pi(GlobalSite{s}) = 0.0;
   }
   EnergyMap emap(QuadraticPotential{.mass = 1.5});
   const auto slow_roll = emap.apply(ctx, cfg);
@@ -165,13 +175,13 @@ void testEnergyBudgetAndEquationOfState() {
     const double dval = A * omega_disc * std::sin(k * x);
     for (std::size_t j = 0; j < N; ++j) {
       for (std::size_t m = 0; m < N; ++m) {
-        const std::size_t idx = l.linearIndex({i, j, m});
-        phi[idx] = pval;
-        pi[idx] = dval;
+        const auto idx = l.linear(GlobalMultiIndex<3>{{i, j, m}});
+        phi(idx) = pval;
+        pi(idx) = dval;
       }
     }
   }
-  EnergyBudgetMapping<RealPairConfig, HiggsSector, PhiReField, HiggsSector, PiField, ZeroPotential>
+  EnergyBudgetMapping<RealPairConfig, HiggsRealSector, PhiReField, HiggsRealSector, PiField, ZeroPotential>
       rad_map;
   const auto rad = rad_map.apply(ctx, cfg);
   std::cout << "[Test 3B: Radiation EOS] rho_K=" << rad.kinetic_density

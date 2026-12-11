@@ -6,6 +6,15 @@
 #include <numbers>
 
 #include "Kosmic/Configuration/FieldConfiguration.h"
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Context/SingleProcessContext.h>
+#include <Kosmic/Execution/Serial.h>
+#include <Kosmic/Lattice/UniformLattice.h>
+#include <Kosmic/Spacetime/Geometry.h>
+#include <Kosmic/Spacetime/Spacetime.h>
+#include <Kosmic/Theory/Field.h>
+#include <Kosmic/Theory/Sector.h>
+
 #include "Kosmic/Stage/Constraint.h"
 #include "Kosmic/Stdlib/Background/FlrwBackgroundLaws.h"
 #include "Kosmic/Stdlib/Diagnostics/EnergyBudgetMapping.h"
@@ -23,39 +32,39 @@ using namespace kosmic::stdlib::gauge;
 using namespace kosmic::stdlib::background;
 using namespace kosmic::stdlib::diagnostics;
 
-struct GaugeSector {};
-struct MatterSector {};
 
-struct Ax { using value_type = double; static constexpr Placement placement = Placement::SITE; };
-struct Ay { using value_type = double; static constexpr Placement placement = Placement::SITE; };
-struct Az { using value_type = double; static constexpr Placement placement = Placement::SITE; };
-struct Ex { using value_type = double; static constexpr Placement placement = Placement::SITE; };
-struct Ey { using value_type = double; static constexpr Placement placement = Placement::SITE; };
-struct Ez { using value_type = double; static constexpr Placement placement = Placement::SITE; };
+using TestSpacetime = kosmic::core::theory::Spacetime<3, kosmic::core::theory::MetricSignature::MOSTLY_PLUS>;
+using TestGeometry = kosmic::core::spacetime::EuclideanGeometry<TestSpacetime>;
+using Lattice3D = kosmic::core::lattice::UniformLattice<TestGeometry>;
+using TestBackend = kosmic::core::execution::SerialBackend;
+using TestContext = kosmic::core::context::SerialContext<3>;
 
-struct PhiC {
-  using value_type = std::complex<double>;
-  static constexpr Placement placement = Placement::SITE;
-};
-struct PiC {
-  using value_type = std::complex<double>;
-  static constexpr Placement placement = Placement::SITE;
-};
-struct PhiR { using value_type = double; static constexpr Placement placement = Placement::SITE; };
-struct PiR { using value_type = double; static constexpr Placement placement = Placement::SITE; };
+inline Lattice3D makePeriodicLattice(std::array<std::size_t, 3> extents,
+                                     std::array<double, 3> spacing) {
+  kosmic::core::spacetime::CoordinateDomain<3> dom{};
+  for (std::size_t a = 0; a < 3; ++a) {
+    dom.lower[a] = 0.0;
+    dom.upper[a] = static_cast<double>(extents[a]) * spacing[a];
+    dom.periodic[a] = true;
+  }
+  return Lattice3D(TestGeometry(dom), extents);
+}
 
-using GaugeMatterConfig =
-    FieldConfiguration<UniformLattice<3>, SerialBackend,
-                       SectorFieldEntry<GaugeSector, Ax, UniformLattice<3>, SerialBackend>,
-                       SectorFieldEntry<GaugeSector, Ay, UniformLattice<3>, SerialBackend>,
-                       SectorFieldEntry<GaugeSector, Az, UniformLattice<3>, SerialBackend>,
-                       SectorFieldEntry<GaugeSector, Ex, UniformLattice<3>, SerialBackend>,
-                       SectorFieldEntry<GaugeSector, Ey, UniformLattice<3>, SerialBackend>,
-                       SectorFieldEntry<GaugeSector, Ez, UniformLattice<3>, SerialBackend>,
-                       SectorFieldEntry<MatterSector, PhiC, UniformLattice<3>, SerialBackend>,
-                       SectorFieldEntry<MatterSector, PiC, UniformLattice<3>, SerialBackend>,
-                       SectorFieldEntry<MatterSector, PhiR, UniformLattice<3>, SerialBackend>,
-                       SectorFieldEntry<MatterSector, PiR, UniformLattice<3>, SerialBackend>>;
+using Ax = theory::Field<"ax", LatticePlacement::SITE, double>;
+using Ay = theory::Field<"ay", LatticePlacement::SITE, double>;
+using Az = theory::Field<"az", LatticePlacement::SITE, double>;
+using Ex = theory::Field<"ex", LatticePlacement::SITE, double>;
+using Ey = theory::Field<"ey", LatticePlacement::SITE, double>;
+using Ez = theory::Field<"ez", LatticePlacement::SITE, double>;
+using PhiC = theory::Field<"phi_c", LatticePlacement::SITE, std::complex<double>>;
+using PiC = theory::Field<"pi_c", LatticePlacement::SITE, std::complex<double>>;
+using PhiR = theory::Field<"phi_r", LatticePlacement::SITE, double>;
+using PiR = theory::Field<"pi_r", LatticePlacement::SITE, double>;
+
+using GaugeSector = theory::Sector<"gauge", theory::FieldSet<Ax, Ay, Az, Ex, Ey, Ez>, theory::ConjugateSet<theory::Conjugate<Ax, Ex>, theory::Conjugate<Ay, Ey>, theory::Conjugate<Az, Ez>>>;
+using MatterSector = theory::Sector<"matter", theory::FieldSet<PhiC, PiC, PhiR, PiR>, theory::ConjugateSet<theory::Conjugate<PhiC, PiC>, theory::Conjugate<PhiR, PiR>>>;
+
+using GaugeMatterConfig = FieldConfiguration<Lattice3D, TestBackend, GaugeSector, MatterSector>;
 
 using DriftStrategy = AbelianElectricDrift<GaugeMatterConfig, GaugeSector, Ax, Ay, Az, Ex, Ey, Ez>;
 using KickStrategy = AbelianPlaquetteKick<GaugeMatterConfig, GaugeSector, Ax, Ay, Az, Ex, Ey, Ez>;
@@ -67,26 +76,26 @@ using ScalarEnergy = EnergyBudgetMapping<GaugeMatterConfig, MatterSector, PhiR, 
 using FriedmannConstraint = FriedmannHamiltonianConstraint<ScalarEnergy>;
 
 // Compile-time core concept checks.
-static_assert(strategy::InPlace<DriftStrategy, SingleProcessContext>);
-static_assert(strategy::InPlace<KickStrategy, SingleProcessContext>);
-static_assert(stage::Constraint<VacGauss, GaugeMatterConfig, SingleProcessContext>);
-static_assert(stage::Constraint<MatterGauss, GaugeMatterConfig, SingleProcessContext>);
-static_assert(stage::Constraint<FriedmannConstraint, GaugeMatterConfig, SingleProcessContext>);
+static_assert(strategy::InPlace<DriftStrategy, TestContext>);
+static_assert(strategy::InPlace<KickStrategy, TestContext>);
+static_assert(stage::Constraint<VacGauss, GaugeMatterConfig, TestContext>);
+static_assert(stage::Constraint<MatterGauss, GaugeMatterConfig, TestContext>);
+static_assert(stage::Constraint<FriedmannConstraint, GaugeMatterConfig, TestContext>);
 
 void testU1GaugeInvarianceAndLaplacian4() {
   constexpr std::size_t N = 16;
   constexpr double h = 0.25;
-  GaugeMatterConfig cfg(UniformLattice<3>({N, N, N}, {h, h, h}));
+  GaugeMatterConfig cfg(TestBackend{}, makePeriodicLattice({N, N, N}, {h, h, h}));
   const auto& l = cfg.lattice();
   const double L = static_cast<double>(N) * h;
   const double k = 2.0 * std::numbers::pi / L;
   constexpr double g = 0.8;
 
-  auto& ax = cfg.field<GaugeSector, Ax>();
-  auto& ay = cfg.field<GaugeSector, Ay>();
-  auto& az = cfg.field<GaugeSector, Az>();
-  auto& phi = cfg.field<MatterSector, PhiC>();
-  auto& phi_r = cfg.field<MatterSector, PhiR>();
+  const auto& ax = cfg.field<GaugeSector, Ax>();
+  const auto& ay = cfg.field<GaugeSector, Ay>();
+  const auto& az = cfg.field<GaugeSector, Az>();
+  const auto& phi = cfg.field<MatterSector, PhiC>();
+  const auto& phi_r = cfg.field<MatterSector, PhiR>();
 
   // Initialize non-trivial phi and A, then test U(1) gauge invariance of |D^2 phi| and J_mu
   // under phi -> e^{i g alpha} phi, A_mu -> A_mu + D^+_mu alpha.
@@ -96,42 +105,43 @@ void testU1GaugeInvarianceAndLaplacian4() {
       const double y = static_cast<double>(j) * h;
       for (std::size_t m = 0; m < N; ++m) {
         const double z = static_cast<double>(m) * h;
-        const std::size_t s = l.linearIndex({i, j, m});
-        phi[s] = std::complex<double>(std::cos(k * x) + 0.3 * std::sin(k * y),
+        const GlobalSite s = l.linear(GlobalMultiIndex<3>{{i, j, m}});
+        phi(s) = std::complex<double>(std::cos(k * x) + 0.3 * std::sin(k * y),
                                       std::sin(k * z) + 0.2 * std::cos(k * y));
-        phi_r[s] = std::sin(k * x);
-        ax[s] = 0.4 * std::sin(k * y);
-        ay[s] = -0.3 * std::cos(k * z);
-        az[s] = 0.2 * std::sin(k * x);
+        phi_r(s) = std::sin(k * x);
+        ax(s) = 0.4 * std::sin(k * y);
+        ay(s) = -0.3 * std::cos(k * z);
+        az(s) = 0.2 * std::sin(k * x);
       }
     }
   }
 
   // Check 4th-order Laplacian accuracy on sin(kx) vs exact -k^2 sin(kx).
-  const std::size_t probe = l.linearIndex({3, 5, 7});
+  const GlobalSite probe = l.linear(GlobalMultiIndex<3>{{3, 5, 7}});
   const double lap2 = Laplacian2::apply(l, phi_r, probe);
   const double lap4 = Laplacian4::apply(l, phi_r, probe);
-  const double lap_exact = -k * k * phi_r[probe];
+  const double lap_exact = -k * k * phi_r(probe);
   assert(std::abs(lap4 - lap_exact) < std::abs(lap2 - lap_exact) * 0.05);
 
   const double mag_lap_before = std::abs(U1CovariantOperators::laplacian3D(l, phi, ax, ay, az, probe, g));
   const double jx_before = U1CovariantOperators::linkCurrent(l, phi, ax, probe, 0, g);
 
   // Apply local gauge transformation alpha(x, y, z) = 0.7 sin(kx) cos(ky) + 0.5 sin(kz).
-  auto alphaAt = [&](std::size_t s) {
-    const auto c = l.coords(s);
+  auto alphaAt = [&](GlobalSite s) {
+    const auto c = l.multi(s);
     const double x = static_cast<double>(c[0]) * h;
     const double y = static_cast<double>(c[1]) * h;
     const double z = static_cast<double>(c[2]) * h;
     return 0.7 * std::sin(k * x) * std::cos(k * y) + 0.5 * std::sin(k * z);
   };
 
-  for (std::size_t s = 0; s < l.totalSites(); ++s) {
+  for (std::size_t s_raw = 0; s_raw < l.validSiteCount(); ++s_raw) {
+    const GlobalSite s{s_raw};
     const double a0 = alphaAt(s);
-    phi[s] *= std::complex<double>(std::cos(g * a0), std::sin(g * a0));
-    ax[s] += (alphaAt(l.neighbour(s, 0, Side::HIGH)) - a0) / h;
-    ay[s] += (alphaAt(l.neighbour(s, 1, Side::HIGH)) - a0) / h;
-    az[s] += (alphaAt(l.neighbour(s, 2, Side::HIGH)) - a0) / h;
+    phi(s) *= std::complex<double>(std::cos(g * a0), std::sin(g * a0));
+    ax(s) += (alphaAt(l.neighbour(s, 0, Side::UPPER)) - a0) / h;
+    ay(s) += (alphaAt(l.neighbour(s, 1, Side::UPPER)) - a0) / h;
+    az(s) += (alphaAt(l.neighbour(s, 2, Side::UPPER)) - a0) / h;
   }
 
   const double mag_lap_after = std::abs(U1CovariantOperators::laplacian3D(l, phi, ax, ay, az, probe, g));
@@ -145,21 +155,21 @@ void testU1GaugeInvarianceAndLaplacian4() {
 }
 
 void testMaxwellLeapfrogGaussLawConservation() {
-  SingleProcessContext ctx{};
+  TestContext ctx{TestBackend{}};
   constexpr std::size_t N = 8;
   constexpr double h = 0.5;
-  GaugeMatterConfig cfg(UniformLattice<3>({N, N, N}, {h, h, h}));
+  GaugeMatterConfig cfg(TestBackend{}, makePeriodicLattice({N, N, N}, {h, h, h}));
   const auto& l = cfg.lattice();
   const double L = static_cast<double>(N) * h;
   const double k = 2.0 * std::numbers::pi / L;
 
   // Initialize transverse wave A_y(x) = sin(k x), E = 0 => div^- E = 0 initially.
-  auto& ay = cfg.field<GaugeSector, Ay>();
+  const auto& ay = cfg.field<GaugeSector, Ay>();
   for (std::size_t i = 0; i < N; ++i) {
     const double val = std::sin(k * static_cast<double>(i) * h);
     for (std::size_t j = 0; j < N; ++j) {
       for (std::size_t m = 0; m < N; ++m) {
-        ay[l.linearIndex({i, j, m})] = val;
+        ay(l.linear(GlobalMultiIndex<3>{{i, j, m}})) = val;
       }
     }
   }

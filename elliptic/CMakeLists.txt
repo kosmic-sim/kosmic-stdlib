@@ -5,3 +5,4 @@ target_include_directories(kosmic_stdlib_elliptic INTERFACE
   $<INSTALL_INTERFACE:include>
 )
 target_compile_features(kosmic_stdlib_elliptic INTERFACE cxx_std_20)
+target_link_libraries(kosmic_stdlib_elliptic INTERFACE Kosmic::Configuration Kosmic::Law Kosmic::Lattice Kosmic::Stage Kosmic::Strategy)

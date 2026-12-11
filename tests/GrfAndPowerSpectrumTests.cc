@@ -6,6 +6,15 @@
 #include <vector>
 
 #include "Kosmic/Configuration/FieldConfiguration.h"
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Context/SingleProcessContext.h>
+#include <Kosmic/Execution/Serial.h>
+#include <Kosmic/Lattice/UniformLattice.h>
+#include <Kosmic/Spacetime/Geometry.h>
+#include <Kosmic/Spacetime/Spacetime.h>
+#include <Kosmic/Theory/Field.h>
+#include <Kosmic/Theory/Sector.h>
+
 #include "Kosmic/Stdlib/Diagnostics/PowerSpectrumMapping.h"
 #include "Kosmic/Stdlib/InitialConditions/GaussianRandomFieldStrategy.h"
 #include "Kosmic/Strategy/Strategy.h"
@@ -18,29 +27,41 @@ using namespace kosmic::core::lattice;
 using namespace kosmic::stdlib::ic;
 using namespace kosmic::stdlib::diagnostics;
 
-struct ScalarSector {};
-struct PhiField {
-  using value_type = double;
-  static constexpr Placement placement = Placement::SITE;
-};
 
-using ScalarConfig =
-    FieldConfiguration<UniformLattice<3>, SerialBackend,
-                       SectorFieldEntry<ScalarSector, PhiField, UniformLattice<3>, SerialBackend>>;
+using TestSpacetime = kosmic::core::theory::Spacetime<3, kosmic::core::theory::MetricSignature::MOSTLY_PLUS>;
+using TestGeometry = kosmic::core::spacetime::EuclideanGeometry<TestSpacetime>;
+using Lattice3D = kosmic::core::lattice::UniformLattice<TestGeometry>;
+using TestBackend = kosmic::core::execution::SerialBackend;
+using TestContext = kosmic::core::context::SerialContext<3>;
+
+inline Lattice3D makePeriodicLattice(std::array<std::size_t, 3> extents,
+                                     std::array<double, 3> spacing) {
+  kosmic::core::spacetime::CoordinateDomain<3> dom{};
+  for (std::size_t a = 0; a < 3; ++a) {
+    dom.lower[a] = 0.0;
+    dom.upper[a] = static_cast<double>(extents[a]) * spacing[a];
+    dom.periodic[a] = true;
+  }
+  return Lattice3D(TestGeometry(dom), extents);
+}
+
+using PhiField = theory::Field<"phi", LatticePlacement::SITE, double>;
+using ScalarSector = theory::Sector<"scalar", theory::FieldSet<PhiField>>;
+using ScalarConfig = FieldConfiguration<Lattice3D, TestBackend, ScalarSector>;
 
 using GrfStrategy =
     GaussianRandomFieldStrategy<ScalarConfig, ScalarSector, PhiField, PowerLawSpectrum>;
 using PsMapping = PowerSpectrumMapping<ScalarConfig, ScalarSector, PhiField>;
 
 // Compile-time core concept checks.
-static_assert(strategy::InPlace<GrfStrategy, SingleProcessContext>);
-static_assert(strategy::Mapping<PsMapping, SingleProcessContext>);
+static_assert(strategy::InPlace<GrfStrategy, TestContext>);
+static_assert(strategy::Mapping<PsMapping, TestContext>);
 
 void testParsevalAndWhiteNoiseEnsemble() {
-  SingleProcessContext ctx{};
+  TestContext ctx{TestBackend{}};
   constexpr std::size_t N = 16;
   constexpr double h = 0.5;
-  ScalarConfig cfg(UniformLattice<3>({N, N, N}, {h, h, h}));
+  ScalarConfig cfg(ctx.backend(), makePeriodicLattice({N, N, N}, {h, h, h}));
 
   // Flat white-noise spectrum P(k) = P0 = 3.2.
   constexpr double P0 = 3.2;
@@ -82,10 +103,10 @@ void testParsevalAndWhiteNoiseEnsemble() {
 }
 
 void testSinglePlaneWaveExactPeak() {
-  SingleProcessContext ctx{};
+  TestContext ctx{TestBackend{}};
   constexpr std::size_t N = 16;
   constexpr double h = 0.25;
-  ScalarConfig cfg(UniformLattice<3>({N, N, N}, {h, h, h}));
+  ScalarConfig cfg(ctx.backend(), makePeriodicLattice({N, N, N}, {h, h, h}));
   const auto& l = cfg.lattice();
   const double L = static_cast<double>(N) * h;
   const double V = L * L * L;
@@ -93,12 +114,12 @@ void testSinglePlaneWaveExactPeak() {
   constexpr double amp = 2.5;
 
   // phi(x) = amp * cos(k0 * x) => two Fourier modes (+k0, -k0) each with |phi_hat|^2 = amp^2 / 4.
-  auto& phi = cfg.field<ScalarSector, PhiField>();
+  const auto& phi = cfg.field<ScalarSector, PhiField>();
   for (std::size_t i = 0; i < N; ++i) {
     const double val = amp * std::cos(k0 * static_cast<double>(i) * h);
     for (std::size_t j = 0; j < N; ++j) {
       for (std::size_t k = 0; k < N; ++k) {
-        phi[l.linearIndex({i, j, k})] = val;
+        phi(l.linear(GlobalMultiIndex<3>{{i, j, k}})) = val;
       }
     }
   }
@@ -121,12 +142,12 @@ void testSinglePlaneWaveExactPeak() {
 }
 
 void testAddToExistingAndCutoff() {
-  SingleProcessContext ctx{};
+  TestContext ctx{TestBackend{}};
   constexpr std::size_t N = 8;
   constexpr double h = 1.0;
-  ScalarConfig cfg(UniformLattice<3>({N, N, N}, {h, h, h}));
-  auto& phi = cfg.field<ScalarSector, PhiField>();
-  for (std::size_t s = 0; s < phi.size(); ++s) phi[s] = 5.0;
+  ScalarConfig cfg(ctx.backend(), makePeriodicLattice({N, N, N}, {h, h, h}));
+  const auto& phi = cfg.field<ScalarSector, PhiField>();
+  for (std::size_t s = 0; s < phi.slots(); ++s) phi(GlobalSite{s}) = 5.0;
 
   GaussianRandomFieldConfig ic_cfg{};
   ic_cfg.seed = 77;

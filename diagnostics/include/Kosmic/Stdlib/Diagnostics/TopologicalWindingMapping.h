@@ -1,5 +1,8 @@
 #pragma once
 
+#include <Kosmic/Lattice/Index.h>
+#include <Kosmic/Configuration/Traversal.h>
+#include <Kosmic/Lattice/StorageLattice.h>
 #include <array>
 #include <cmath>
 #include <complex>
@@ -11,6 +14,43 @@
 #include "Kosmic/Configuration/FieldConfiguration.h"
 #include "Kosmic/Law/DynamicalLaw.h"
 #include "Kosmic/Strategy/Strategy.h"
+
+
+namespace kosmic::stdlib::detail {
+
+#ifndef KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+#define KOSMIC_STDLIB_PHYSICAL_TRAVERSAL_DEFINED
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+void forEachPhysicalElement(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    core::configuration::forEachOwnedElement<P>(backend, lattice, f);
+  } else {
+    core::configuration::forEachElement<P>(backend, lattice, f);
+  }
+}
+
+template <core::lattice::LatticePlacement P, typename L, typename B, typename F>
+double sumOverPhysicalElements(const B& backend, const L& lattice, const F& f) {
+  if constexpr (core::lattice::OwnershipLattice<L>) {
+    return core::configuration::sumOverOwnedElements<P>(backend, lattice, f);
+  } else {
+    using I = core::lattice::IndexOf<L, P>;
+    double local = 0.0;
+    if constexpr (P == core::lattice::LatticePlacement::HOMOGENEOUS) {
+      local = f(I{0});
+    } else {
+      local = backend.exec.parallelSum(
+          core::lattice::slotRange<P>(lattice).raw(), KOSMIC_LAMBDA(std::size_t raw) {
+            const I i{raw};
+            return core::lattice::isValidElement(lattice, i) ? f(i) : 0.0;
+          });
+    }
+    return backend.dist.allReduceSum(local);
+  }
+}
+#endif
+
+}  // namespace kosmic::stdlib::detail
 
 namespace kosmic::stdlib::diagnostics {
 
@@ -92,18 +132,18 @@ class TopologicalWindingMapping {
     const auto& im_field = config.template field<ImSector, ImField>();
 
     using Index = typename std::remove_cvref_t<decltype(re_field)>::index;
-    using ReValue = typename std::remove_cvref_t<decltype(re_field)>::value_type;
-    constexpr core::Placement kPlacement = std::remove_cvref_t<decltype(re_field)>::placement;
+    using ReValue = typename std::remove_cvref_t<decltype(re_field)>::valueType;
+    constexpr core::lattice::LatticePlacement kPlacement = std::remove_cvref_t<decltype(re_field)>::field::placement;
     constexpr bool kSingleComplex =
         std::is_same_v<ReSector, ImSector> && std::is_same_v<ReField, ImField> &&
         detail::IsStdComplex<ReValue>::value;
 
     auto phaseAt = [re_field, im_field](Index s) noexcept -> double {
       if constexpr (kSingleComplex) {
-        const auto z = re_field[s];
+        const auto z = re_field(s);
         return std::atan2(static_cast<double>(z.imag()), static_cast<double>(z.real()));
       } else {
-        return std::atan2(static_cast<double>(im_field[s]), static_cast<double>(re_field[s]));
+        return std::atan2(static_cast<double>(im_field(s)), static_cast<double>(re_field(s)));
       }
     };
 
@@ -120,8 +160,8 @@ class TopologicalWindingMapping {
                           (static_cast<double>(ext[2]) * l.spacing(2));
 
     TopologicalWindingResult res{};
-    res.time = config.clock.time;
-    res.step_count = config.clock.step_count;
+    res.time = config.clock.t;
+    res.step_count = config.clock.step;
 
     constexpr double kInvTwoPi = 1.0 / (2.0 * std::numbers::pi);
 
@@ -130,11 +170,11 @@ class TopologicalWindingMapping {
       const std::size_t ax_b = kPlanes[p][1];
       const std::size_t ax_n = kPlanes[p][2];
 
-      const double abs_sum = core::configuration::sumOverOwnedElements<kPlacement>(
+      const double abs_sum = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
           ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-            const Index sa = l.neighbour(s, ax_a, core::Side::HIGH);
-            const Index sb = l.neighbour(s, ax_b, core::Side::HIGH);
-            const Index sab = l.neighbour(sa, ax_b, core::Side::HIGH);
+            const Index sa = l.neighbour(s, ax_a, core::lattice::Side::UPPER);
+            const Index sb = l.neighbour(s, ax_b, core::lattice::Side::UPPER);
+            const Index sab = l.neighbour(sa, ax_b, core::lattice::Side::UPPER);
 
             const double t0 = phaseAt(s);
             const double ta = phaseAt(sa);
@@ -147,11 +187,11 @@ class TopologicalWindingMapping {
             return std::abs(winding);
           });
 
-      const double signed_sum = core::configuration::sumOverOwnedElements<kPlacement>(
+      const double signed_sum = kosmic::stdlib::detail::sumOverPhysicalElements<kPlacement>(
           ctx.backend(), l, KOSMIC_LAMBDA(Index s) {
-            const Index sa = l.neighbour(s, ax_a, core::Side::HIGH);
-            const Index sb = l.neighbour(s, ax_b, core::Side::HIGH);
-            const Index sab = l.neighbour(sa, ax_b, core::Side::HIGH);
+            const Index sa = l.neighbour(s, ax_a, core::lattice::Side::UPPER);
+            const Index sb = l.neighbour(s, ax_b, core::lattice::Side::UPPER);
+            const Index sab = l.neighbour(sa, ax_b, core::lattice::Side::UPPER);
 
             const double t0 = phaseAt(s);
             const double ta = phaseAt(sa);
